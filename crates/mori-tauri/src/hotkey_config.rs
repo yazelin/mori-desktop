@@ -41,6 +41,10 @@ pub const PICKER_SHORTCUT_ID: &str = "picker";
 #[cfg(target_os = "linux")]
 pub const SLEEP_SHORTCUT_ID: &str = "sleep";
 
+/// Portal session 註冊「貼上最後結果」chord 的穩定 ID。
+#[cfg(target_os = "linux")]
+pub const PASTE_LAST_SHORTCUT_ID: &str = "paste-last";
+
 /// VoiceInput slot shortcuts(Alt+0~9 → slot-0 … slot-9)的 portal id prefix。
 #[cfg(target_os = "linux")]
 pub const SLOT_ID_PREFIX: &str = "slot-";
@@ -64,6 +68,10 @@ pub const PORTAL_CANCEL_EVENT: &str = "portal-cancel-fired";
 /// Picker chord 觸發事件(開 profile picker overlay)。
 pub const PORTAL_PICKER_EVENT: &str = "portal-picker-fired";
 
+/// 「貼上最後結果」觸發事件。在按鍵**放開**時發:按下當下修飾鍵還壓著,
+/// 這時送出的 Ctrl+V 會變成別的組合。
+pub const PASTE_LAST_EVENT: &str = "paste-last-fired";
+
 /// VoiceInput slot 觸發事件(payload 是 slot 編號 u8)。
 pub const PROFILE_SLOT_EVENT: &str = "portal-profile-slot";
 
@@ -76,6 +84,7 @@ const DEFAULT_TOGGLE: &str = "Ctrl+Alt+Space";
 const DEFAULT_CANCEL: &str = "Ctrl+Alt+Escape";
 const DEFAULT_PICKER: &str = "Ctrl+Alt+P";
 const DEFAULT_SLEEP: &str = "Ctrl+Alt+Z";
+const DEFAULT_PASTE_LAST: &str = "Ctrl+Alt+V";
 const DEFAULT_VOICE_SLOT_MODIFIER: &str = "Alt";
 const DEFAULT_AGENT_SLOT_MODIFIER: &str = "Ctrl+Alt";
 
@@ -104,6 +113,9 @@ pub struct HotkeyConfig {
     pub picker: String,
     /// Wave 4:Sleep — annuli `POST /rings/new`(do_sleep,寫一篇反思 ring)。
     pub sleep: String,
+    /// 在游標處再貼一次上一筆語音輸入結果。跟其他熱鍵撞鍵或設成貼上鍵時只略過
+    /// 這一個,不讓整批熱鍵失效。
+    pub paste_last: String,
     /// Toggle chord 的觸發語意 — `toggle`(一按切換)或 `hold`(按住錄、放開停)。
     pub toggle_mode: ToggleMode,
     /// 套用到 voice slot 0~9 的 modifier(預設 `Alt`)。
@@ -123,6 +135,7 @@ impl Default for HotkeyConfig {
             cancel: DEFAULT_CANCEL.to_string(),
             picker: DEFAULT_PICKER.to_string(),
             sleep: DEFAULT_SLEEP.to_string(),
+            paste_last: DEFAULT_PASTE_LAST.to_string(),
             toggle_mode: ToggleMode::default(),
             voice_slot_modifier: DEFAULT_VOICE_SLOT_MODIFIER.to_string(),
             agent_slot_modifier: DEFAULT_AGENT_SLOT_MODIFIER.to_string(),
@@ -140,6 +153,7 @@ pub enum HotkeyAction {
     Picker,
     /// Wave 4:trigger annuli `POST /rings/new`(do_sleep)。
     Sleep,
+    PasteLast,
     VoiceSlot(u8),
     AgentSlot(u8),
 }
@@ -156,6 +170,7 @@ impl HotkeyAction {
             HotkeyAction::Cancel => "cancel".to_string(),
             HotkeyAction::Picker => "picker".to_string(),
             HotkeyAction::Sleep => "sleep".to_string(),
+            HotkeyAction::PasteLast => PASTE_LAST_SHORTCUT_ID.to_string(),
             HotkeyAction::VoiceSlot(n) => format!("slot-{n}"),
             HotkeyAction::AgentSlot(n) => format!("agent-slot-{n}"),
         }
@@ -168,6 +183,7 @@ impl HotkeyAction {
             HotkeyAction::Cancel => "Mori — 錄音中按下取消(丟棄音檔,不送出)".to_string(),
             HotkeyAction::Picker => "Mori — 開 Profile picker 視窗(方向鍵選)".to_string(),
             HotkeyAction::Sleep => "Mori — 進入睡眠反思(寫一輪年輪)".to_string(),
+            HotkeyAction::PasteLast => "Mori — 貼上最後一次語音輸入結果".to_string(),
             HotkeyAction::VoiceSlot(0) => {
                 "Mori — VoiceInput 純語音輸入(USER-00 極簡聽寫)".to_string()
             }
@@ -292,6 +308,25 @@ impl HotkeyConfig {
             }
         }
 
+        // 最後才加:這一鍵有問題時只略過它(舊設定可能早就把 Ctrl+Alt+V 給了別的功能)。
+        let paste_last = HotkeyBinding {
+            action: HotkeyAction::PasteLast,
+            key: self.paste_last.clone(),
+        };
+        let normalized = normalize_for_compare(&paste_last.key);
+        if paste_last.to_shortcut().is_err()
+            || normalized == "CTRL+V"
+            || normalized == "CTRL+SHIFT+V"
+            || seen.contains_key(&normalized)
+        {
+            tracing::warn!(
+                key = %paste_last.key,
+                "paste_last hotkey skipped (invalid, a paste shortcut, or already used)",
+            );
+        } else {
+            out.push(paste_last);
+        }
+
         Ok(out)
     }
 }
@@ -405,7 +440,26 @@ mod tests {
     fn defaults_resolve_without_conflict() {
         let cfg = HotkeyConfig::default();
         let bindings = cfg.resolve().unwrap();
-        assert_eq!(bindings.len(), 24); // toggle + cancel + picker + sleep + 10 voice + 10 agent
+        assert_eq!(bindings.len(), 25); // toggle + cancel + picker + sleep + paste_last + 10 voice + 10 agent
+    }
+
+    #[test]
+    fn bad_paste_last_is_skipped_without_breaking_the_rest() {
+        for key in ["Ctrl+V", "Shift+Ctrl+V", "Alt+Ctrl+Space", "not a key"] {
+            let cfg = HotkeyConfig {
+                paste_last: key.to_string(),
+                ..Default::default()
+            };
+            let bindings = cfg.resolve().unwrap();
+            assert_eq!(bindings.len(), 24, "{key}");
+            assert!(bindings.iter().all(|b| b.action != HotkeyAction::PasteLast));
+        }
+        // 舊設定把 Ctrl+Alt+V 給了別的功能:保留使用者的設定
+        let cfg = HotkeyConfig {
+            picker: "Ctrl+Alt+V".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.resolve().unwrap().len(), 24);
     }
 
     #[cfg(target_os = "linux")]

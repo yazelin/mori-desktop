@@ -163,6 +163,8 @@ pub struct AppState {
     /// 在 handle_hotkey_toggle 時寫入，run_voice_input_pipeline 時讀取。
     /// 必須在錄音開始前抓，此時焦點還在使用者的目標視窗上。
     pub hotkey_window_context: Mutex<HotkeyWindowContext>,
+    /// 上一筆語音輸入結果,給「貼上最後結果」熱鍵用。只留在記憶體,重啟就清掉。
+    pub last_voice_result: Mutex<Option<String>>,
     /// 5J: 目前跑著的 transcribe + agent pipeline tokio task。
     /// Ctrl+Alt+Esc 在 Phase::Transcribing / Responding 階段可以 abort 它,
     /// kill_on_drop 會把 claude / gemini / codex 子程序連帶 SIGKILL。
@@ -3191,6 +3193,34 @@ fn handle_agent_profile_slot(app: AppHandle, state: Arc<AppState>, slot: u8) {
     }
 }
 
+/// 放開熱鍵後再等一下,讓使用者有時間放掉 Ctrl / Alt。
+const PASTE_LAST_MODIFIER_GRACE_MS: u64 = 350;
+
+fn paste_last_voice_result(app: AppHandle, state: Arc<AppState>) {
+    // 錄音或處理中不插隊貼字。
+    if matches!(
+        *state.phase.lock(),
+        Phase::Recording { .. } | Phase::Transcribing | Phase::Responding { .. }
+    ) {
+        return;
+    }
+    let Some(text) = state.last_voice_result.lock().clone() else {
+        tracing::info!("paste-last: nothing to paste yet");
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(PASTE_LAST_MODIFIER_GRACE_MS)).await;
+        let win_ctx = capture_window_context();
+        let controller = crate::selection::PlatformPasteController::new(app);
+        if let Err(e) = controller
+            .paste_back_for_process(&text, &win_ctx.process_name, None)
+            .await
+        {
+            tracing::warn!(?e, "paste-last failed");
+        }
+    });
+}
+
 // ─── 5F-1: Window context capture ────────────────────────────────────
 
 /// 熱鍵按下瞬間抓到的視窗資訊。此時焦點還在使用者的目標視窗，是抓 context 的唯一可靠時機。
@@ -5205,6 +5235,8 @@ async fn run_voice_input_pipeline(
     // VoiceInput 模式：有最終文字就貼回游標（agent mode 也適用——LLM 工具呼叫
     // 之外還有文字回覆時當作要貼）。使用熱鍵瞬間抓到的 process name 判斷
     // terminal vs 一般 app，自動用 Ctrl+V 或 Ctrl+Shift+V。
+    // 先記下來:貼上失敗或貼錯視窗時,使用者要能用熱鍵再貼一次。
+    *state.last_voice_result.lock() = Some(cleaned_text.clone());
     let paste_result = {
         let controller = crate::selection::PlatformPasteController::new(app.clone());
         controller
@@ -6458,6 +6490,7 @@ fn main() {
         mode: Mutex::new(read_startup_mode()),
         ollama_warmup: Mutex::new(None),
         hotkey_window_context: Mutex::new(HotkeyWindowContext::default()),
+        last_voice_result: Mutex::new(None),
         pipeline_task: Mutex::new(None),
         wake_word: Mutex::new(None),
         recording_session: Mutex::new(None),
@@ -7668,6 +7701,13 @@ fn main() {
                         Err(e) => tracing::warn!(error = %e, "annuli POST /rings/new failed"),
                     }
                 });
+            });
+
+            // #182:在目前游標處再貼一次上一筆語音輸入結果
+            let handle_paste_last = app.handle().clone();
+            let state_for_paste_last = state_for_setup.clone();
+            app.listen(hotkey_config::PASTE_LAST_EVENT, move |_event| {
+                paste_last_voice_result(handle_paste_last.clone(), state_for_paste_last.clone());
             });
 
             // 5F-2: Alt+0~9 VoiceInput profile 切換

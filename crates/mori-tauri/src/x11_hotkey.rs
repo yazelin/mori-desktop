@@ -21,7 +21,8 @@ use tauri::{AppHandle, Emitter};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 use crate::hotkey_config::{
-    HotkeyAction, HotkeyConfig, AGENT_SLOT_EVENT, MORI_SLEEP_EVENT, PORTAL_CANCEL_EVENT,
+    HotkeyAction, HotkeyConfig, AGENT_SLOT_EVENT, MORI_SLEEP_EVENT, PASTE_LAST_EVENT,
+    PORTAL_CANCEL_EVENT,
     PORTAL_HOTKEY_PRESSED, PORTAL_HOTKEY_RELEASED, PORTAL_PICKER_EVENT, PROFILE_SLOT_EVENT,
 };
 
@@ -80,6 +81,12 @@ pub fn register(app: &AppHandle, config: &HotkeyConfig) -> Result<()> {
                 event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed;
             match &action {
                 HotkeyAction::Toggle => dispatch_toggle(&app_clone, is_pressed),
+                // 放開才貼,見 PASTE_LAST_EVENT。
+                HotkeyAction::PasteLast => {
+                    if !is_pressed {
+                        dispatch(&app_clone, &action);
+                    }
+                }
                 _ => {
                     if is_pressed {
                         dispatch(&app_clone, &action);
@@ -119,6 +126,7 @@ fn dispatch(app: &AppHandle, action: &HotkeyAction) {
         HotkeyAction::Cancel => app.emit(PORTAL_CANCEL_EVENT, ()),
         HotkeyAction::Picker => app.emit(PORTAL_PICKER_EVENT, ()),
         HotkeyAction::Sleep => app.emit(MORI_SLEEP_EVENT, ()),
+        HotkeyAction::PasteLast => app.emit(PASTE_LAST_EVENT, ()),
         HotkeyAction::VoiceSlot(n) => app.emit(PROFILE_SLOT_EVENT, *n),
         HotkeyAction::AgentSlot(n) => app.emit(AGENT_SLOT_EVENT, *n),
     };

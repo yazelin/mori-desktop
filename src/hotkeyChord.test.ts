@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chordFromEvent, normalizeChord } from "./hotkeyChord";
+import { chordFromEvent, normalizeChord, pasteLastProblem } from "./hotkeyChord";
 
 const ev = (code: string, mods: Partial<Record<"ctrlKey" | "altKey" | "shiftKey" | "metaKey", boolean>> = {}) => ({
   code,
@@ -48,5 +48,17 @@ describe("normalizeChord", () => {
   });
   it("不同的鍵不相等", () => {
     expect(normalizeChord("Ctrl+Alt+P")).not.toBe(normalizeChord("Ctrl+Alt+O"));
+  });
+});
+
+describe("pasteLastProblem", () => {
+  it("rejects paste shortcuts and the recording key", () => {
+    expect(pasteLastProblem("Ctrl+V", "Ctrl+Alt+Space")).toBe("paste_key");
+    expect(pasteLastProblem("Shift+Ctrl+V", "Ctrl+Alt+Space")).toBe("paste_key");
+    expect(pasteLastProblem("Alt+Ctrl+Space", "Ctrl+Alt+Space")).toBe("same_as_toggle");
+  });
+
+  it("accepts the default", () => {
+    expect(pasteLastProblem("Ctrl+Alt+V", "Ctrl+Alt+Space")).toBeNull();
   });
 });

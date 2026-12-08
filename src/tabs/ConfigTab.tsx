@@ -18,7 +18,7 @@ import { setLocale } from "../i18n";
 import { listThemes, setActiveTheme, themesDir, loadActiveTheme, type ThemeEntry } from "../theme";
 import { Select } from "../Select";
 import { HotkeyInput } from "../HotkeyInput";
-import { normalizeChord } from "../hotkeyChord";
+import { normalizeChord, pasteLastProblem } from "../hotkeyChord";
 import {
   IconHome,
   IconCloud,
@@ -1512,6 +1512,16 @@ function ConfigTab({
 
   const saveConfig = async () => {
     if (rawError) { setStatus({ kind: "err", message: `JSON: ${rawError}` }); return; }
+    const hotkeys = JSON.parse(raw)?.hotkeys;
+    const problem = pasteLastProblem(
+      getStr(hotkeys, "paste_last", "Ctrl+Alt+V"),
+      getStr(hotkeys, "toggle", "Ctrl+Alt+Space"),
+    );
+    // 只擋使用者自己填的值:預設值撞鍵時後端會略過那一鍵,不該擋住整份設定存檔。
+    if (problem && hotkeys?.paste_last) {
+      setStatus({ kind: "err", message: t(`config_tab.rows.paste_last_${problem}`) });
+      return;
+    }
     setStatus({ kind: "saving" });
     try {
       await invoke("config_write", { text: raw });
@@ -2256,6 +2266,22 @@ function ConfigTab({
               />
             </FormRow>
             <FormRow
+              label="paste last"
+              hint={t("config_tab.rows.hint_hotkey_paste_last")}
+            >
+              <HotkeyInput
+                value={getStr(cfg.hotkeys, "paste_last", "Ctrl+Alt+V")}
+                placeholder="Ctrl+Alt+V"
+                onChange={(chord) =>
+                  applyPatch((c) => {
+                    const h = ensureSubObj(c, "hotkeys");
+                    setStrOrUndef(h, "paste_last", chord);
+                    if (Object.keys(h).length === 0) delete c.hotkeys;
+                  })
+                }
+              />
+            </FormRow>
+            <FormRow
               label="picker"
               hint={t("config_tab.rows.hint_hotkey_picker")}
             >
@@ -2276,6 +2302,7 @@ function ConfigTab({
                 ["toggle", getStr(cfg.hotkeys, "toggle", "Ctrl+Alt+Space")],
                 ["cancel", getStr(cfg.hotkeys, "cancel", "Ctrl+Alt+Escape")],
                 ["picker", getStr(cfg.hotkeys, "picker", "Ctrl+Alt+P")],
+                ["paste_last", getStr(cfg.hotkeys, "paste_last", "Ctrl+Alt+V")],
               ] as const;
               const dup = chords.find(
                 ([, a], i) => chords.some(([, b], j) => j > i && normalizeChord(a) === normalizeChord(b)),
