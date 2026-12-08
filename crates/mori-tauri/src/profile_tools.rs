@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mori_core::llm::{ChatMessage, LlmProvider};
-use mori_core::voice_cleanup::{programmatic_cleanup, CleanupLevel};
+use mori_core::voice_cleanup::{programmatic_cleanup_with, CleanupLevel};
 use mori_core::voice_input_profile::{parse_profile, ResolvedProvider};
 
 fn profile_dir(kind: &str) -> Result<PathBuf, String> {
@@ -107,14 +107,14 @@ pub async fn profile_try(stem: String, text: String, input: String) -> Result<St
         .await?;
     }
     if !matches!(level, CleanupLevel::None) {
-        out = programmatic_cleanup(&out);
+        out = programmatic_cleanup_with(&out, profile.zh_variant_effective());
     }
     let substitute = crate::correction_substitute_config::CorrectionSubstituteConfig::load(
         &crate::mori_dir().join("config.json"),
     );
     if substitute.enabled {
-        let md = std::fs::read_to_string(crate::mori_dir().join("corrections.md"))
-            .unwrap_or_default();
+        let md =
+            std::fs::read_to_string(crate::mori_dir().join("corrections.md")).unwrap_or_default();
         out = mori_core::corrections_apply::apply_corrections(&out, &md);
     }
     Ok(out)
@@ -166,7 +166,10 @@ mod tests {
         std::fs::write(dir.path().join("b.md"), "B").unwrap();
         assert!(copy_in(dir.path(), "a", "b").is_err());
         assert!(rename_in(dir.path(), "a", "b").is_err());
-        assert_eq!(std::fs::read_to_string(dir.path().join("b.md")).unwrap(), "B");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.md")).unwrap(),
+            "B"
+        );
         assert!(dir.path().join("a.md").exists());
     }
 
@@ -194,7 +197,9 @@ mod tests {
     #[test]
     fn optimize_keeps_file_includes() {
         let original = "提示\n\n#file:~/.mori/corrections.md\n";
-        assert!(keep_file_includes(original, "改寫".into()).ends_with("#file:~/.mori/corrections.md"));
+        assert!(
+            keep_file_includes(original, "改寫".into()).ends_with("#file:~/.mori/corrections.md")
+        );
         let kept = "改寫\n#file:~/.mori/corrections.md".to_string();
         assert_eq!(keep_file_includes(original, kept.clone()), kept);
     }
