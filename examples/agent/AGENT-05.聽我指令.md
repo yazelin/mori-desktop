@@ -25,6 +25,7 @@
 
 # provider: codex-bash     # 進階:有裝 Codex CLI 才打開
 enable_file_include: true
+include_persona: true       # 對話類模式：提示詞開頭帶完整人設（SOUL.md、USER.md）；純工具類模式不要開
 enable_read_skill: true
 enabled_skills:
   - ask_gemini

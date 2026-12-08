@@ -9,6 +9,7 @@
 
 # provider: codex-bash    # 進階:有裝 Codex CLI 才打開
 enable_file_include: true   # 啟用 #file: 預處理(讓 body 能引用 ~/.mori/corrections.md)
+include_persona: true       # 對話類模式：提示詞開頭帶完整人設（SOUL.md、USER.md）；純工具類模式不要開
 # enable_read_skill: true  # 若要讓 LLM 動態呼叫 read_file_text skill，打開這行
 
 # enabled_skills 留空 = 全 built-in skill 都可用(包含 open_url / open_app

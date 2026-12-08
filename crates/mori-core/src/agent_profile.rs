@@ -52,6 +52,10 @@ pub struct AgentFrontmatter {
     /// 用於「轉發 / bridge」型 profile(如 ZeroType bridge),避免不必要二次
     /// LLM call 卡 hang。
     pub agent_mode: Option<String>,
+    /// 這個模式要不要在提示詞開頭帶完整人設（`SOUL.md`、`USER.md`）。
+    /// 預設 `false`：純工具類模式（翻譯、摘要）求快，提示詞維持原樣。
+    /// 對話類模式設 `true`，Mori 才會用完整的個性與對使用者的認識來回話。
+    pub include_persona: bool,
 }
 
 impl Default for AgentFrontmatter {
@@ -65,6 +69,7 @@ impl Default for AgentFrontmatter {
             enable_read: false,
             shell_skills: Vec::new(),
             agent_mode: None,
+            include_persona: false,
         }
     }
 }
@@ -197,6 +202,7 @@ struct AgentFrontmatterRaw {
     pub enable_read: bool,
     pub shell_skills: Vec<ShellSkillDef>,
     pub agent_mode: Option<String>,
+    pub include_persona: bool,
 }
 
 fn parse_agent_frontmatter(s: &str) -> AgentFrontmatter {
@@ -228,6 +234,7 @@ fn parse_agent_frontmatter(s: &str) -> AgentFrontmatter {
         enable_read: raw.enable_read,
         shell_skills: raw.shell_skills,
         agent_mode: raw.agent_mode,
+        include_persona: raw.include_persona,
     }
 }
 
@@ -703,6 +710,7 @@ pub const DEFAULT_AGENT_MD: &str = r#"---
 # provider: codex-bash     # 進階:有裝 Codex CLI 才打開
 enable_file_include: true   # 啟用 #file: 預處理（讓 body 能引用 ~/.mori/corrections.md）
 # enable_read_skill: true  # 若要讓 LLM 動態呼叫 read_file_text skill，打開這行
+include_persona: true       # 對話類模式：提示詞開頭帶完整人設（SOUL.md、USER.md）；純工具類模式不要開
 
 # enabled_skills 留空 = 全 built-in skill 都可用（包含 open_url / open_app
 # / send_keys / google_search / ask_chatgpt / ask_gemini / find_youtube 等）
@@ -851,6 +859,61 @@ mod tests {
         assert!(p.frontmatter.enable_file_include);
         assert!(p.frontmatter.enable_read_skill);
         assert!(!p.frontmatter.enable_read); // legacy not set
+    }
+
+    #[test]
+    fn frontmatter_include_persona_defaults_false() {
+        assert!(!AgentFrontmatter::default().include_persona);
+        // 沒有 frontmatter、frontmatter 沒寫這一欄，都是不帶
+        assert!(!parse_agent_profile("t", "just body").frontmatter.include_persona);
+        let p = parse_agent_profile("t", "---\nprovider: groq\n---\nbody");
+        assert!(!p.frontmatter.include_persona);
+        // 寫壞的 frontmatter 退回預設，也是不帶
+        let bad = parse_agent_profile("t", "---\ninclude_persona: [oops\n---\nbody");
+        assert!(!bad.frontmatter.include_persona);
+    }
+
+    #[test]
+    fn frontmatter_include_persona_true_parses() {
+        let p = parse_agent_profile("t", "---\ninclude_persona: true\n---\nbody");
+        assert!(p.frontmatter.include_persona);
+        assert_eq!(p.body, "body");
+        let off = parse_agent_profile("t", "---\ninclude_persona: false\n---\nbody");
+        assert!(!off.frontmatter.include_persona);
+    }
+
+    /// 內建模式裡，對話類的帶人設，純工具類的不帶（工具類求快，提示詞不能變長）。
+    #[test]
+    fn builtin_conversational_profiles_enable_persona() {
+        let flag = |filename: &str| {
+            let content = get_agent_starter_content(filename)
+                .unwrap_or_else(|| panic!("找不到內建模式 {filename}"));
+            parse_agent_profile(filename, content).frontmatter.include_persona
+        };
+        assert!(parse_agent_profile("AGENT", DEFAULT_AGENT_MD).frontmatter.include_persona);
+        assert!(flag("AGENT-02.工作流.md"));
+        assert!(flag("AGENT-05.聽我指令.md"));
+        assert!(flag("AGENT-02.workflow.md"));
+        assert!(flag("AGENT-05.listen.md"));
+        for tool_only in [
+            "AGENT-01.翻譯助手.md",
+            "AGENT-03.ZeroType Agent.md",
+            "AGENT-04.YouTube 摘要.md",
+            "AGENT-06.Obsidian.md",
+            "AGENT-01.translate.md",
+            "AGENT-03.zerotype-agent.md",
+            "AGENT-04.youtube-summary.md",
+            "AGENT-06.obsidian.md",
+        ] {
+            assert!(!flag(tool_only), "{tool_only} 不該帶人設");
+        }
+        // examples/ 裡的預設模式檔跟內建常數一致
+        for example in [
+            include_str!("../../../examples/agent/AGENT.md"),
+            include_str!("../../../examples-en/agent/AGENT.md"),
+        ] {
+            assert!(parse_agent_profile("AGENT", example).frontmatter.include_persona);
+        }
     }
 
     #[test]

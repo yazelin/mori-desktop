@@ -23,6 +23,7 @@ mod mcp_cmd;
 mod cue_state;
 mod notification_config;
 mod permission_broker;
+mod persona_cache;
 #[cfg(target_os = "linux")]
 mod portal_hotkey;
 mod recording;
@@ -4228,13 +4229,25 @@ async fn run_agent_pipeline(
             };
             (default_vault_root(), spirit)
         };
-        let soul_text = vault_root_opt
-            .as_deref()
-            .and_then(|root| load_soul_content(root, &spirit_name_for_wiki));
+        // 人設來源：遠端抓回來的快取 → 本機 vault 的 identity/。
+        // 只有 frontmatter 開了 include_persona 的模式會把完整人設放進提示詞；
+        // 沒開的模式提示詞跟原本逐字相同。
+        let persona = persona_cache::pick_persona(
+            persona_cache::cache_dir().and_then(|dir| persona_cache::load(&dir)),
+            vault_root_opt
+                .as_deref()
+                .and_then(|root| persona_cache::load_local_identity(root, &spirit_name_for_wiki)),
+        );
         let mut system_prompt = if body_expanded.trim().is_empty() {
-            build_system_prompt(soul_text.as_deref(), &memory_index, &ctx)
+            let soul_text = persona.as_ref().map(|p| p.soul.as_str());
+            build_system_prompt(soul_text, &memory_index, &ctx)
         } else {
-            format!("{}\n\n---\n\n{}", body_expanded, context_section)
+            persona_cache::compose_agent_prompt(
+                persona.as_ref(),
+                agent_profile.frontmatter.include_persona,
+                &body_expanded,
+                &context_section,
+            )
         };
 
         // Wave 7 L-mori 記憶之森(Karpathy LLM Wiki pattern)— 把 wiki/index.md
@@ -4760,9 +4773,13 @@ async fn run_agent_pipeline(
                 });
             }
 
-            // 遠端記憶：把這一輪對話記成一筆紀錄。只在線上時送，離線時不寫；
-            // 使用者與回覆各截 2000 字。不擋介面，失敗也不重送。
-            if let Some(link) = state.memory_link.clone() {
+            // 遠端記憶：把這一輪對話記成一筆紀錄。只有帶人設的對話類模式才記，
+            // 只在線上時送，離線時不寫；使用者與回覆各截 2000 字。不擋介面，失敗也不重送。
+            if let Some(link) = state
+                .memory_link
+                .clone()
+                .filter(|_| agent_profile.frontmatter.include_persona)
+            {
                 let body = mori_core::memory::fallback::format_episode(&transcript, &response);
                 tokio::spawn(async move {
                     link.log_episode(&body).await;
@@ -5651,6 +5668,8 @@ pub(crate) fn default_vault_root() -> Option<std::path::PathBuf> {
 ///
 /// 找不到 / 讀失敗 / 空字串 → `None`(caller 自己 fallback,不 panic)。
 /// `vault_root` 抽參數是為了 unit test 可以餵 tempdir。
+// 人設現在經 `persona_cache`（遠端快取 → 本機 identity/）讀；這支只剩測試在用。
+#[cfg(test)]
 fn load_soul_content(vault_root: &std::path::Path, spirit_name: &str) -> Option<String> {
     let path = vault_root
         .join(spirit_name)
@@ -7085,6 +7104,18 @@ fn main() {
                     Arc::downgrade(&link),
                     mori_core::memory::fallback::PROBE_INTERVAL,
                 ));
+                // 人設：啟動時背景抓一次更新快取。失敗只記一行、沿用舊快取，不擋啟動。
+                // log 不印人設內容，也不印錯誤細節。
+                if let Some(dir) = persona_cache::cache_dir() {
+                    let remote = link.remote().clone();
+                    tauri::async_runtime::spawn(async move {
+                        match persona_cache::refresh(&remote, &dir).await {
+                            Ok(true) => tracing::info!("persona cache refreshed"),
+                            Ok(false) => tracing::warn!("persona fetch 回空白，沿用舊快取"),
+                            Err(_) => tracing::warn!("persona fetch 失敗，沿用舊快取"),
+                        }
+                    });
+                }
             }
 
             // ── Ollama warm-up(僅當 provider=ollama)─────
