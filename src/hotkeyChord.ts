@@ -74,3 +74,14 @@ export function normalizeChord(chord: string): string {
   const keys = parts.filter((p) => !order.includes(p));
   return [...mods.sort(), ...keys].join("+");
 }
+
+/**
+ * 「貼上最後結果」熱鍵不能用的值:跟錄音鍵相同,或本身就是貼上鍵(會自己觸發自己)。
+ * 回傳原因代碼;可以用回 null。
+ */
+export function pasteLastProblem(pasteLast: string, toggle: string): "paste_key" | "same_as_toggle" | null {
+  const chord = normalizeChord(pasteLast);
+  if (chord === "ctrl+v" || chord === "ctrl+shift+v") return "paste_key";
+  if (chord === normalizeChord(toggle)) return "same_as_toggle";
+  return null;
+}

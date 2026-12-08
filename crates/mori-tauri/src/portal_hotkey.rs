@@ -18,7 +18,8 @@ use tauri::{AppHandle, Emitter};
 use crate::hotkey_config::{
     HotkeyConfig, AGENT_SLOT_EVENT, AGENT_SLOT_ID_PREFIX, CANCEL_SHORTCUT_ID, MORI_SLEEP_EVENT, PICKER_SHORTCUT_ID, SLEEP_SHORTCUT_ID,
     PORTAL_CANCEL_EVENT, PORTAL_HOTKEY_PRESSED, PORTAL_HOTKEY_RELEASED, PORTAL_PICKER_EVENT,
-    PROFILE_SLOT_EVENT, SLOT_ID_PREFIX, TOGGLE_SHORTCUT_ID,
+    PROFILE_SLOT_EVENT, SLOT_ID_PREFIX, TOGGLE_SHORTCUT_ID, PASTE_LAST_EVENT,
+    PASTE_LAST_SHORTCUT_ID,
 };
 
 /// App ID we register with the portal Registry. Must match
@@ -189,6 +190,10 @@ pub async fn run(app: AppHandle, config: HotkeyConfig) -> Result<()> {
                 if id == TOGGLE_SHORTCUT_ID {
                     if let Err(e) = app.emit(PORTAL_HOTKEY_RELEASED, ()) {
                         tracing::warn!(?e, "failed to emit portal-hotkey-released event");
+                    }
+                } else if id == PASTE_LAST_SHORTCUT_ID {
+                    if let Err(e) = app.emit(PASTE_LAST_EVENT, ()) {
+                        tracing::warn!(?e, "failed to emit paste-last event");
                     }
                 }
             }
