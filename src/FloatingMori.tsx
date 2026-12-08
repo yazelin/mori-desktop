@@ -50,8 +50,13 @@ const amplify = (v: number) => Math.sqrt(Math.min(v * 4, 1.0));
 
 // 錄音中連續這麼久都沒收到聲音,浮動視窗改顯示提示(麥克風沒開 / 選錯裝置時才看得出來)
 const NO_SOUND_GRACE_MS = 2500;
-// 低於辨識前守門的預設門檻(peak RMS 0.012)才算沒聲音;比這高的小聲說話仍會被辨識,不能提示「沒聽到」
-const NO_SOUND_LEVEL = 0.012;
+// 低於辨識前守門的門檻(peak RMS,預設 0.012)才算沒聲音;比這高的小聲說話仍會被辨識,不能提示「沒聽到」
+const DEFAULT_NO_SOUND_LEVEL = 0.012;
+// 跟 voice_input.min_audio_rms 連動(#193);範圍與預設值對齊 main.rs 的 read_voice_min_audio_rms
+export const noSoundLevelFrom = (configured: unknown) =>
+  typeof configured === "number" && Number.isFinite(configured)
+    ? Math.min(0.2, Math.max(0.001, configured))
+    : DEFAULT_NO_SOUND_LEVEL;
 export const noSoundForTooLong = (lastSoundAtMs: number, startedAtMs: number, nowMs: number) =>
   nowMs - Math.max(lastSoundAtMs, startedAtMs) > NO_SOUND_GRACE_MS;
 
@@ -241,6 +246,7 @@ function FloatingMori() {
   // 5F-3A: 音量驅動的 aura（0.0–1.0，後端 ~30Hz emit）
   const [volume, setVolume] = useState(0);
   const lastSoundAtRef = useRef(0);
+  const noSoundLevelRef = useRef(noSoundLevelFrom(undefined));
   const [noSound, setNoSound] = useState(false);
 
   // 5F-3A 波紋：音量超過門檻時 spawn 一個 ripple element，CSS animation
@@ -300,6 +306,7 @@ function FloatingMori() {
       try {
         const raw = await invoke<string>("config_read");
         const parsed = JSON.parse(raw);
+        noSoundLevelRef.current = noSoundLevelFrom(parsed?.voice_input?.min_audio_rms);
         setFloatingCfg({
           animated: parsed?.floating?.animated ?? true,
           wander: parsed?.floating?.wander ?? false,
@@ -403,7 +410,7 @@ function FloatingMori() {
     const unlistenVolume = listen<number>("audio-level", (e) => {
       const v = e.payload;
       setVolume(v);
-      if (v >= NO_SOUND_LEVEL) lastSoundAtRef.current = Date.now();
+      if (v >= noSoundLevelRef.current) lastSoundAtRef.current = Date.now();
 
       // 音量超過門檻 + 距離上一個波紋 > 限流間隔 → 發新波紋
       const now = performance.now();

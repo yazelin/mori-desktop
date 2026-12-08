@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { noSoundForTooLong, spriteStyle, visualFor } from "./FloatingMori";
+import { noSoundForTooLong, noSoundLevelFrom, spriteStyle, visualFor } from "./FloatingMori";
 
 const manifest = {
   schema_version: "1.2",
@@ -72,5 +72,18 @@ describe("noSoundForTooLong", () => {
   it("resets when sound arrives", () => {
     expect(noSoundForTooLong(12_900, 10_000, 13_000)).toBe(false);
     expect(noSoundForTooLong(12_900, 10_000, 15_500)).toBe(true);
+  });
+});
+
+describe("noSoundLevelFrom", () => {
+  it("follows voice_input.min_audio_rms", () => {
+    expect(noSoundLevelFrom(0.05)).toBe(0.05);
+  });
+
+  it("clamps and falls back like the backend gate", () => {
+    expect(noSoundLevelFrom(0)).toBe(0.001);
+    expect(noSoundLevelFrom(1)).toBe(0.2);
+    expect(noSoundLevelFrom(undefined)).toBe(0.012);
+    expect(noSoundLevelFrom("0.05")).toBe(0.012);
   });
 });
