@@ -872,11 +872,13 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let uri = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
+        // 逾時給寬一點：Windows 對沒人聽的本機埠會重試約 2 秒才回報連線被拒，
+        // 逾時設太短會先逾時，就不是在測「連線被拒」了
         let store = RemoteMemoryStore::new(RemoteMemoryConfig {
             endpoint: uri,
             token: FAKE_TOKEN.into(),
-            timeout: Duration::from_secs(2),
-            read_timeout: Duration::from_secs(2),
+            timeout: Duration::from_secs(15),
+            read_timeout: Duration::from_secs(15),
         })
         .unwrap();
         assert!(matches!(store.health().await, Err(RemoteError::Unreachable(_))));
