@@ -146,6 +146,20 @@ function FrontmatterForm({
             />
           </FormRow>
 
+          <FormRow label="zh_variant" hint="覆蓋全域中文轉換(cleanup_level 為 none 時不轉換)">
+            <Select
+              value={fm.zh_variant ?? ""}
+              allowEmpty
+              emptyLabel="(用 config 預設)"
+              onChange={(v) => patch("zh_variant", v)}
+              options={[
+                { value: "tw", label: "繁體(台灣)" },
+                { value: "cn", label: "簡體" },
+                { value: "none", label: "不轉換" },
+              ]}
+            />
+          </FormRow>
+
           <FormRow label="cleanup_level" hint="覆蓋全域 cleanup_level">
             <Select
               value={fm.cleanup_level ?? ""}
