@@ -100,6 +100,103 @@ impl LinuxPasteController {
     }
 }
 
+/// 貼上後等多久再還原剪貼簿。目標程式收到貼上鍵後才讀剪貼簿,太早還原會貼到
+/// 舊內容。跟 Windows 版同值。
+const CLIPBOARD_RESTORE_DELAY_MS: u64 = 700;
+
+/// 貼上前備份的剪貼簿內容(#185)。
+struct ClipboardBackup {
+    target: &'static str,
+    data: Vec<u8>,
+}
+
+/// xclip 一次只能提供一種格式,從原本的 TARGETS 挑最能代表內容的那個:
+/// 檔案 > 純文字 > 圖片 > HTML。
+fn pick_backup_target(targets: &str) -> Option<&'static str> {
+    [
+        "x-special/gnome-copied-files",
+        "text/uri-list",
+        "UTF8_STRING",
+        "image/png",
+        "image/jpeg",
+        "image/bmp",
+        "text/html",
+    ]
+    .into_iter()
+    .find(|want| targets.lines().any(|t| t == *want))
+}
+
+/// 讀 CLIPBOARD 的指定格式。用 `timeout` 包住:持有剪貼簿的程式沒回應時
+/// xclip 會一直等,不能因此擋住貼上。
+fn read_clipboard(target: &str) -> Option<Vec<u8>> {
+    let output = Command::new("timeout")
+        .args(["1", "xclip", "-selection", "clipboard", "-o", "-t", target])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+fn write_clipboard(target: &str, data: &[u8]) -> Result<()> {
+    let mut child = Command::new("xclip")
+        .args(["-selection", "clipboard", "-t", target, "-i"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawn xclip — is xclip installed? run setup-wayland-input.sh")?;
+    child
+        .stdin
+        .take()
+        .context("get xclip stdin")?
+        .write_all(data)
+        .context("write to xclip stdin")?;
+    // xclip 讀完 stdin 就 fork 到背景持有 selection,前景行程隨即結束。
+    let status = child.wait().context("wait for xclip")?;
+    if !status.success() {
+        anyhow::bail!("xclip exited {status}");
+    }
+    Ok(())
+}
+
+fn backup_clipboard() -> Option<ClipboardBackup> {
+    let targets = read_clipboard("TARGETS")?;
+    let target = pick_backup_target(&String::from_utf8_lossy(&targets))?;
+    let data = read_clipboard(target).filter(|d| !d.is_empty())?;
+    Some(ClipboardBackup { target, data })
+}
+
+/// 剪貼簿仍是我們寫入的文字才還原,不蓋掉使用者新複製的內容。
+fn restore_clipboard_if_unchanged(backup: &ClipboardBackup, written: &str) -> &'static str {
+    if read_clipboard("UTF8_STRING").as_deref() != Some(written.as_bytes()) {
+        return "clipboard_changed";
+    }
+    match write_clipboard(backup.target, &backup.data) {
+        Ok(()) => "restored",
+        Err(_) => "restore_failed",
+    }
+}
+
+fn schedule_clipboard_restore(backup: ClipboardBackup, written: String) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS)).await;
+        let reason = restore_clipboard_if_unchanged(&backup, &written);
+        let ok = reason == "restored";
+        tracing::info!(
+            ok,
+            reason,
+            target = backup.target,
+            "clipboard restore after paste"
+        );
+        mori_core::event_log::append(serde_json::json!({
+            "kind": "clipboard_restore",
+            "ok": ok,
+            "reason": reason,
+            "target": backup.target,
+        }));
+    });
+}
+
 /// Terminal app 用 Ctrl+Shift+V（Ctrl+V 在 terminal 是「送 literal ^V 字元」）。
 /// 其他 app 都用 Ctrl+V。比對 process_name（lowercase）的子字串。
 fn needs_shift_for_paste(process_name: &str) -> bool {
@@ -125,24 +222,12 @@ impl LinuxPasteController {
         process_name: &str,
         override_shortcut: Option<mori_core::voice_input_profile::PasteShortcut>,
     ) -> Result<PasteResult> {
+        // 貼上前先備份使用者原本複製的內容,貼完再還原(#185)。
+        let backup = backup_clipboard();
+
         // 用 xclip 寫 X11 CLIPBOARD（純 X11，不碰 Wayland portal，不會跳對話框）。
         // XWayland 會把 X11 CLIPBOARD 同步到 Wayland clipboard，所有 app 都拿得到。
-        let mut child = Command::new("xclip")
-            .args(["-selection", "clipboard"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("spawn xclip — is xclip installed? run setup-wayland-input.sh")?;
-        {
-            let stdin = child.stdin.as_mut().context("get xclip stdin")?;
-            stdin
-                .write_all(text.as_bytes())
-                .context("write text to xclip stdin")?;
-        }
-        // xclip fork 後變成 daemon hold selection，不 wait 它（會卡）。
-        // 直接放任，selection ownership 會在下一次 xclip 寫入時被取代。
-        drop(child);
+        write_clipboard("UTF8_STRING", text.as_bytes())?;
 
         tokio::time::sleep(Duration::from_millis(80)).await;
 
@@ -174,6 +259,10 @@ impl LinuxPasteController {
                     tool = if on_x11 { "xdotool" } else { "ydotool" },
                     "paste-back dispatched",
                 );
+                // 只有貼上鍵送出了才還原;失敗時文字要留在剪貼簿給使用者自己貼。
+                if let Some(backup) = backup {
+                    schedule_clipboard_restore(backup, text.to_string());
+                }
                 Ok(PasteResult::Pasted)
             }
             Err(e) => {
@@ -287,6 +376,57 @@ pub fn send_enter() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_backup_target_by_content_kind() {
+        let files = "TARGETS\nUTF8_STRING\ntext/uri-list\nx-special/gnome-copied-files";
+        assert_eq!(
+            pick_backup_target(files),
+            Some("x-special/gnome-copied-files")
+        );
+        assert_eq!(
+            pick_backup_target("text/html\nUTF8_STRING"),
+            Some("UTF8_STRING")
+        );
+        assert_eq!(
+            pick_backup_target("text/html\nimage/png"),
+            Some("image/png")
+        );
+        assert_eq!(pick_backup_target("TARGETS\nTIMESTAMP"), None);
+    }
+
+    /// 會改寫剪貼簿,只在拋棄式的 X server 上手動跑:
+    /// `xvfb-run cargo test -p mori-tauri --bin mori-tauri clipboard_round_trip -- --ignored`
+    #[test]
+    #[ignore = "needs a throwaway X server"]
+    fn clipboard_round_trip() {
+        let png = [0x89u8, b'P', b'N', b'G', 0, 1, 2, 255];
+        for (target, data) in [
+            ("UTF8_STRING", "原本的文字 A\n第二行".as_bytes()),
+            ("image/png", &png[..]),
+            ("text/uri-list", b"file:///tmp/a.txt\r\n".as_slice()),
+        ] {
+            write_clipboard(target, data).unwrap();
+            let backup = backup_clipboard().expect("backup");
+            write_clipboard("UTF8_STRING", "聽寫結果".as_bytes()).unwrap();
+            assert_eq!(
+                restore_clipboard_if_unchanged(&backup, "聽寫結果"),
+                "restored"
+            );
+            assert_eq!(read_clipboard(target).as_deref(), Some(data), "{target}");
+        }
+
+        // 貼上期間使用者複製了 B:保留 B
+        write_clipboard("UTF8_STRING", b"A").unwrap();
+        let backup = backup_clipboard().expect("backup");
+        write_clipboard("UTF8_STRING", "聽寫結果".as_bytes()).unwrap();
+        write_clipboard("UTF8_STRING", b"B").unwrap();
+        assert_eq!(
+            restore_clipboard_if_unchanged(&backup, "聽寫結果"),
+            "clipboard_changed"
+        );
+        assert_eq!(read_clipboard("UTF8_STRING").as_deref(), Some(&b"B"[..]));
+    }
 
     #[test]
     fn detects_ydotool_0_1_named_key_help() {
