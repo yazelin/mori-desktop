@@ -166,6 +166,39 @@ function StarterTemplateModal({
   );
 }
 
+/** 複製 / 更名(#179)。 */
+function CopyRenameButtons({ kind, stem, onDone }: { kind: Kind; stem: string; onDone: () => void }) {
+  const { t } = useTranslation();
+  const run = async (command: "profile_copy" | "profile_rename", label: string, initial: string) => {
+    const newStem = prompt(label, initial)?.trim();
+    if (!newStem || newStem === stem) return;
+    try {
+      await invoke(command, { kind, stem, newStem });
+      onDone();
+    } catch (e) {
+      alert(String(e));
+    }
+  };
+  return (
+    <>
+      <button
+        className="mori-btn small"
+        onClick={() => run("profile_copy", t("profiles_tab.copy_prompt"), `${stem}-copy`)}
+      >
+        {t("profiles_tab.copy_button")}
+      </button>
+      {!(kind === "agent" && stem === "AGENT") && (
+        <button
+          className="mori-btn small"
+          onClick={() => run("profile_rename", t("profiles_tab.rename_prompt"), stem)}
+        >
+          {t("profiles_tab.rename_button")}
+        </button>
+      )}
+    </>
+  );
+}
+
 function NewProfileButton({
   kind,
   onCreated,
@@ -339,6 +372,7 @@ function ProfilesTab() {
                 >
                   {t("profiles_tab.edit_button")}
                 </button>
+                <CopyRenameButtons kind="voice" stem={p.stem} onDone={reload} />
               </div>
             </div>
           ))}
@@ -375,6 +409,7 @@ function ProfilesTab() {
                 >
                   {t("profiles_tab.edit_button")}
                 </button>
+                <CopyRenameButtons kind="agent" stem={p.stem} onDone={reload} />
               </div>
             </div>
           ))}
