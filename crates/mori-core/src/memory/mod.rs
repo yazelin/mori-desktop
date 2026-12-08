@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod annuli;
 pub mod markdown;
+pub mod remote;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemoryType {
