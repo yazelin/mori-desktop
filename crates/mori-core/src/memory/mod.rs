@@ -58,6 +58,50 @@ impl MemoryType {
     }
 }
 
+/// `write_with_outcome` 的結果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WriteOutcome {
+    /// 寫完之後這筆記憶的新 id（跟傳進去的不同時才有）。之後再改同一筆要用這個。
+    pub new_id: Option<String>,
+    /// 走了備案時的說明。
+    pub note: Option<WriteNote>,
+    /// 伺服器回報「同類仍然有效的事實」（`sameKindActive`，不含剛寫的這筆）。
+    /// 要取代其中一筆請用 edit。
+    pub same_kind_active: Vec<SameKindFact>,
+}
+
+/// 同類仍然有效的事實。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SameKindFact {
+    /// 例如 `fact-<id>`，可以直接拿去 edit。
+    pub id: String,
+    pub text: String,
+}
+
+impl WriteOutcome {
+    /// 給 LLM 看的提醒；沒有同類事實就是空字串。
+    pub fn same_kind_hint(&self) -> String {
+        if self.same_kind_active.is_empty() {
+            return String::new();
+        }
+        let list: Vec<String> = self
+            .same_kind_active
+            .iter()
+            .map(|f| format!("{}（{}）", f.id, f.text))
+            .collect();
+        format!("同類仍有效的事實：{}，要取代請用 edit", list.join("、"))
+    }
+}
+
+/// 寫入走了備案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteNote {
+    /// 要取代的那筆記憶找不到（已被更新或不存在），改存成新的一筆。
+    SupersededMissing,
+    /// 遠端暫時寫不進去，已先存在本機。
+    SavedLocally,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Memory {
     pub id: String,
@@ -100,6 +144,13 @@ pub trait MemoryStore: Send + Sync {
 
     /// 寫入或更新
     async fn write(&self, memory: Memory) -> Result<()>;
+
+    /// 寫入並回報結果細節（寫成幾號、有沒有走備案）。預設就是 `write`，什麼都不多報；
+    /// 遠端記憶 store 會覆寫它。
+    async fn write_with_outcome(&self, memory: Memory) -> Result<WriteOutcome> {
+        self.write(memory).await?;
+        Ok(WriteOutcome::default())
+    }
 
     /// 搜尋(phase 1: grep + LLM 判斷;phase 5+: vector search)
     async fn search(&self, query: &str, limit: usize) -> Result<Vec<Memory>>;
