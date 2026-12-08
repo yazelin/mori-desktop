@@ -79,9 +79,58 @@ pub fn read_cleanup_level() -> CleanupLevel {
     }
 }
 
+/// 中文輸出轉換。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZhVariant {
+    /// 台灣正體(含詞彙,預設)
+    #[default]
+    Tw,
+    /// 簡體
+    Cn,
+    /// 不轉換
+    None,
+}
+
+impl ZhVariant {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "tw" => Some(Self::Tw),
+            "cn" => Some(Self::Cn),
+            "none" => Some(Self::None),
+            _ => Option::None,
+        }
+    }
+}
+
+/// 從 `~/.mori/config.json` 讀 `voice_input.zh_variant`,沒設或看不懂用台灣正體。
+pub fn read_zh_variant() -> ZhVariant {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .and_then(|h| {
+            std::fs::read_to_string(std::path::PathBuf::from(h).join(".mori").join("config.json"))
+                .ok()
+        })
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|j| {
+            j.pointer("/voice_input/zh_variant")
+                .and_then(|v| v.as_str())
+                .and_then(ZhVariant::parse)
+        })
+        .unwrap_or_default()
+}
+
 /// 程式化 cleanup — 純 string-in / string-out,所有規則 deterministic。
 pub fn programmatic_cleanup(input: &str) -> String {
-    let mut s = zhconv::zhconv(input, zhconv::Variant::ZhTW);
+    programmatic_cleanup_with(input, ZhVariant::Tw)
+}
+
+pub fn programmatic_cleanup_with(input: &str, variant: ZhVariant) -> String {
+    let mut s = match variant {
+        ZhVariant::Tw => zhconv::zhconv(input, zhconv::Variant::ZhTW),
+        ZhVariant::Cn => zhconv::zhconv(input, zhconv::Variant::ZhCN),
+        ZhVariant::None => input.to_string(),
+    };
     s = strip_whisper_hallucinations(&s);
     s = strip_wrapping_quotes(&s);
     s = halfwidth_to_fullwidth_near_cjk(&s);
@@ -105,6 +154,13 @@ fn strip_whisper_hallucinations(s: &str) -> String {
         "請按讚訂閱",
         "請按讚並訂閱",
         "歡迎訂閱",
+        // 簡體輸出或不轉換時用
+        "感谢观看",
+        "感谢收看",
+        "请订阅",
+        "请按赞订阅",
+        "请按赞并订阅",
+        "欢迎订阅",
     ];
     let mut out = s.to_string();
     for p in phrases.iter() {
@@ -306,6 +362,14 @@ mod tests {
         let out = programmatic_cleanup("第一行\n\n   第二行   有空白\n");
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines, vec!["第一行", "第二行 有空白"]);
+    }
+
+    #[test]
+    fn zh_variant_controls_conversion() {
+        assert_eq!(programmatic_cleanup_with("這個軟體", ZhVariant::Cn), "这个软件");
+        assert_eq!(programmatic_cleanup_with("这个软件", ZhVariant::None), "这个软件");
+        assert_eq!(programmatic_cleanup_with("好的感谢观看", ZhVariant::Cn), "好的");
+        assert_eq!(programmatic_cleanup_with("这个软件", ZhVariant::Tw), "這個軟體");
     }
 
     #[test]

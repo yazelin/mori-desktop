@@ -6,6 +6,7 @@
 //! 1. Parse corrections.md entries — 每行 `wrong, wrong2 -> suggested`
 //! 2. 排序 wrong variants 按字串長度遞減(避免 substring 部分套到)
 //! 3. 對 cleaned text 跑 `text.replace(wrong, suggested)`
+//! 4. 最後套正規表示式條目 `- /pattern/ -> replacement`(依檔案順序,`$1` 取群組)
 //!
 //! 設計:單純字典條目自然 context-free(就是 STT 諧音怪字 → 正字),正常書面
 //! 中文不會誤觸。如果 user 自己寫進去某個會誤觸的 pair,user 是 quality gate。
@@ -34,6 +35,9 @@ pub fn parse_corrections(content: &str) -> Vec<(String, String)> {
         if suggested.is_empty() {
             continue;
         }
+        if regex_source(wrongs_str).is_some() {
+            continue; // 正規表示式條目另外處理,裡面的逗號不能拿來切
+        }
         for wrong in wrongs_str.split(',') {
             let w = wrong.trim();
             if w.is_empty() || w == suggested {
@@ -51,6 +55,33 @@ pub fn parse_corrections(content: &str) -> Vec<(String, String)> {
     entries
 }
 
+/// `/pattern/` → `pattern`;不是這個格式回 None。
+fn regex_source(wrongs: &str) -> Option<&str> {
+    wrongs
+        .strip_prefix('/')?
+        .strip_suffix('/')
+        .filter(|p| !p.is_empty())
+}
+
+/// 抽出 `- /pattern/ -> replacement` 條目。寫壞的 pattern 跳過並記 log。
+fn parse_regex_rules(content: &str) -> Vec<(regex::Regex, String)> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let inner = line.trim().strip_prefix("- ")?;
+            let (wrongs, suggested) = inner.rsplit_once(" -> ")?;
+            let source = regex_source(wrongs.trim())?;
+            match regex::Regex::new(source) {
+                Ok(re) => Some((re, suggested.trim().to_string())),
+                Err(e) => {
+                    tracing::warn!(?e, pattern = source, "corrections.md: invalid regex skipped");
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
 /// 對 text 套用 corrections。strict string `text.replace(wrong, suggested)`,
 /// 從最長 wrong 開始套。
 pub fn apply_corrections(text: &str, corrections_md: &str) -> String {
@@ -60,6 +91,9 @@ pub fn apply_corrections(text: &str, corrections_md: &str) -> String {
         if result.contains(wrong.as_str()) {
             result = result.replace(wrong.as_str(), suggested.as_str());
         }
+    }
+    for (re, replacement) in parse_regex_rules(corrections_md) {
+        result = re.replace_all(&result, replacement.as_str()).into_owned();
     }
     result
 }
@@ -136,6 +170,19 @@ mod tests {
         let md = "- 英檔 -> 音檔\n";
         let text = "完全無關的中文";
         assert_eq!(apply_corrections(text, md), text);
+    }
+
+    #[test]
+    fn apply_regex_entry() {
+        let md = "- /(?i)chat\\s?gpt/ -> ChatGPT\n- /(\\d{1,3}) 趴/ -> $1%\n";
+        assert_eq!(apply_corrections("chat gpt 說有 50 趴", md), "ChatGPT 說有 50%");
+        assert!(parse_corrections(md).is_empty());
+    }
+
+    #[test]
+    fn invalid_regex_is_skipped() {
+        let md = "- /(/ -> X\n- 英檔 -> 音檔\n";
+        assert_eq!(apply_corrections("(英檔", md), "(音檔");
     }
 
     #[test]

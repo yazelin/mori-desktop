@@ -466,6 +466,7 @@
       "hint_llm_routing_agent": "agent loop 用哪個 provider(預設 = provider)",
       "hint_llm_routing_skills": "skill_name → provider(空 = 用 agent / provider)",
       "hint_startup_mode": "啟動時預設模式。voice_input = 純 dictation 不過 agent;agent = 跟 Mori 對話;background = 麥克風關。改完重啟生效",
+      "hint_voice_zh_variant": "中文輸出轉換,預設台灣正體。只影響程式化後處理,cleanup_level 為 none 時不轉換;LLM 整理的提示詞若要求繁體,仍以 LLM 輸出為底。",
       "hint_voice_cleanup": "smart=LLM+程式 / minimal=只程式 / none=raw 直貼",
       "hint_voice_trim_silence": "錄音送 STT 前先修剪首尾靜音（建議開啟）",
       "hint_voice_trim_silence_min_ms": "靜音連續至少幾毫秒才修剪（也會套用到中間停頓）",

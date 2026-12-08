@@ -18,6 +18,7 @@ import { setLocale } from "../i18n";
 import { listThemes, setActiveTheme, themesDir, loadActiveTheme, type ThemeEntry } from "../theme";
 import { Select } from "../Select";
 import { HotkeyInput } from "../HotkeyInput";
+import { correctionProblems } from "../correctionsCheck";
 import { normalizeChord, pasteLastProblem } from "../hotkeyChord";
 import {
   IconHome,
@@ -1542,6 +1543,11 @@ function ConfigTab({
   };
 
   const saveCorrections = async () => {
+    const problems = correctionProblems(corrText);
+    if (problems.length > 0) {
+      setCorrStatus({ kind: "err", message: problems.slice(0, 3).join(";") });
+      return;
+    }
     setCorrStatus({ kind: "saving" });
     try {
       await invoke("corrections_write", { text: corrText });
@@ -1762,6 +1768,22 @@ function ConfigTab({
                   { value: "voice_input", label: "voice_input(dictation,啟動即可用)" },
                   { value: "agent", label: "agent(對話模式,跟 Mori 互動)" },
                   { value: "background", label: "background(假寐,麥克風關)" },
+                ]}
+              />
+            </FormRow>
+            <FormRow label="zh_variant" hint={t("config_tab.rows.hint_voice_zh_variant")}>
+              <Select
+                value={cfg.voice_input?.zh_variant ?? "tw"}
+                onChange={(v) =>
+                  applyPatch((c) => {
+                    const vi = ensureSubObj(c, "voice_input");
+                    vi.zh_variant = v;
+                  })
+                }
+                options={[
+                  { value: "tw", label: "繁體(台灣)" },
+                  { value: "cn", label: "簡體" },
+                  { value: "none", label: "不轉換" },
                 ]}
               />
             </FormRow>

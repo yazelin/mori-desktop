@@ -111,6 +111,8 @@ pub struct VoiceInputFrontmatter {
     pub paste_shortcut: Option<PasteShortcut>,
     /// 覆蓋全域 cleanup_level
     pub cleanup_level: Option<CleanupLevel>,
+    /// 覆蓋全域 `voice_input.zh_variant`(tw / cn / none)
+    pub zh_variant: Option<crate::voice_cleanup::ZhVariant>,
     /// 5E-3:cleanup LLM call 之前注入哪些 memory type 進 system prompt(read-only)。
     /// 用來給 VoiceInput 提供「校正詞庫 / 專有名詞 / 個人慣用語」之類 context,
     /// 例 `[voice_dict]`。Memory 寫入仍只走 Agent 模式。
@@ -151,6 +153,7 @@ impl Default for VoiceInputFrontmatter {
             stt_provider: None,
             paste_shortcut: None,
             cleanup_level: None,
+            zh_variant: None,
             inject_memory_types: None,
         }
     }
@@ -211,6 +214,12 @@ pub struct VoiceInputProfile {
 }
 
 impl VoiceInputProfile {
+    pub fn zh_variant_effective(&self) -> crate::voice_cleanup::ZhVariant {
+        self.frontmatter
+            .zh_variant
+            .unwrap_or_else(crate::voice_cleanup::read_zh_variant)
+    }
+
     pub fn cleanup_level_effective(&self) -> CleanupLevel {
         self.frontmatter
             .cleanup_level
@@ -308,6 +317,7 @@ fn parse_frontmatter(s: &str) -> VoiceInputFrontmatter {
                     _ => None,
                 };
             }
+            "zh_variant" => fm.zh_variant = crate::voice_cleanup::ZhVariant::parse(value),
             "cleanup_level" => {
                 fm.cleanup_level = match value {
                     "smart" => Some(CleanupLevel::Smart),

@@ -4981,7 +4981,7 @@ async fn run_voice_input_pipeline(
     transcript: String,
     routing: Arc<mori_core::llm::Routing>,
 ) {
-    use mori_core::voice_cleanup::{programmatic_cleanup, CleanupLevel};
+    use mori_core::voice_cleanup::{programmatic_cleanup_with, CleanupLevel};
 
     state.set_phase(
         &app,
@@ -5181,7 +5181,7 @@ async fn run_voice_input_pipeline(
     let cleaned_text = match level {
         CleanupLevel::None => after_llm,
         CleanupLevel::Minimal | CleanupLevel::Smart => {
-            let after = programmatic_cleanup(&after_llm);
+            let after = programmatic_cleanup_with(&after_llm, profile.zh_variant_effective());
             tracing::debug!(
                 level = level.as_str(),
                 chars_in = after_llm.chars().count(),
