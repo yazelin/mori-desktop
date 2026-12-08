@@ -13,6 +13,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { splitFrontmatter, buildProfileText, AnyObj } from "./profile-form";
 import { IconVoiceMic, IconTree, IconClose, IconWarning, IconCheck } from "./icons";
 import { Select } from "./Select";
+import { ProfileTools } from "./ProfileTools";
 
 type Kind = "voice" | "agent";
 
@@ -640,9 +641,13 @@ export function ProfileEditor({
   };
 
   const dirty = raw !== origRaw;
+  const close = () => {
+    if (dirty && !confirm("有未儲存的變更,確定要關閉?")) return;
+    onClose();
+  };
 
   return (
-    <div className="mori-modal-backdrop" onClick={onClose}>
+    <div className="mori-modal-backdrop" onClick={close}>
       <div className="mori-modal mori-profile-modal" onClick={(e) => e.stopPropagation()}>
         <div className="mori-modal-header">
           <div className="mori-modal-title">
@@ -669,7 +674,7 @@ export function ProfileEditor({
               onClick={() => setView("raw")}
             >Raw</button>
           </div>
-          <button className="mori-btn ghost" onClick={onClose} title="關閉"><IconClose width={14} height={14} /></button>
+          <button className="mori-btn ghost" onClick={close} title="關閉"><IconClose width={14} height={14} /></button>
         </div>
         <div className="mori-modal-body">
           {loading ? (
@@ -699,6 +704,7 @@ export function ProfileEditor({
                 onChange={(e) => setBody(e.target.value)}
                 placeholder="profile body — 人格 / 行為指示 / corrections #file: 等"
               />
+              <ProfileTools kind={kind} stem={stem} draft={raw} body={body} onApply={setBody} />
             </div>
           )}
         </div>

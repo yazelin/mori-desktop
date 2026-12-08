@@ -23,6 +23,7 @@ mod mcp_cmd;
 mod cue_state;
 mod notification_config;
 mod permission_broker;
+mod profile_tools;
 mod persona_cache;
 #[cfg(target_os = "linux")]
 mod portal_hotkey;
@@ -6628,6 +6629,10 @@ fn main() {
             profile_read,
             profile_write,
             profile_delete,
+            profile_tools::profile_copy,
+            profile_tools::profile_rename,
+            profile_tools::profile_try,
+            profile_tools::profile_optimize,
             open_profile_dir,
             list_starter_templates,
             install_starter_template,
