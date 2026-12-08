@@ -9,6 +9,7 @@ use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
 pub mod annuli;
+pub mod fallback;
 pub mod markdown;
 pub mod remote;
 

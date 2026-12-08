@@ -5,6 +5,7 @@ mod action_skills;
 mod annuli_commands;
 mod annuli_config;
 mod annuli_supervisor;
+mod memory_remote_config;
 mod body_registry;
 mod character_pack;
 mod context_provider;
@@ -138,6 +139,9 @@ pub struct AppState {
     /// Ctrl+Alt+Z hotkey 觸發 /sleep。None 表示沒接 annuli。
     /// C:同 memory,RwLock 包起來支援 hot reload。
     pub annuli: parking_lot::RwLock<Option<Arc<mori_core::annuli::AnnuliClient>>>,
+    /// 遠端記憶（`memory_remote` 就緒時才有）。跟 `memory` 是同一個 store，
+    /// 另外留一份具體型別，給狀態顯示、連線探測與對話紀錄用。
+    pub memory_link: Option<Arc<mori_core::memory::fallback::FallbackMemoryStore>>,
     /// D-1: annuli 子 process supervisor。啟動時 spawn task 寫進去,持有 Child
     /// handle(kill_on_drop)。Some 之後就 own 那個 python process,app 退出時
     /// 子 process 跟著掛。`info` 給 status command 回報「我們有沒有 spawn / 為什麼」。
@@ -194,6 +198,14 @@ impl AppState {
     /// 拿 annuli client 的 snapshot(若有設且 enabled)。
     pub fn annuli_handle(&self) -> Option<Arc<mori_core::annuli::AnnuliClient>> {
         self.annuli.read().clone()
+    }
+
+    /// 長期記憶現在走哪裡。沒設遠端時固定回「本機、沒離線」。
+    pub fn memory_link_status(&self) -> mori_core::memory::fallback::MemoryLinkStatus {
+        match &self.memory_link {
+            Some(link) => link.status(),
+            None => mori_core::memory::fallback::MemoryLinkStatus::local_only(),
+        }
     }
 
     fn set_phase(&self, app: &AppHandle, new_phase: Phase) {
@@ -1916,6 +1928,14 @@ async fn memory_delete(state: tauri::State<'_, Arc<AppState>>, id: String) -> Re
         .map_err(|e| format!("delete: {e}"))
 }
 
+/// 長期記憶現在走遠端還是本機、有沒有離線。
+#[tauri::command]
+fn memory_status(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> mori_core::memory::fallback::MemoryLinkStatus {
+    state.memory_link_status()
+}
+
 /// 5L-5: 全文搜尋 memory(name / description / body 都搜)。
 /// 回傳跟 memory_list 一樣的 MemoryEntry,加上 hit 程度可後續排序(現在依 store 順序)。
 // ─── 5O: Dependencies IPC ────────────────────────────────────────
@@ -2428,6 +2448,19 @@ fn apply_annuli_config_to_state(
     state: &AppState,
     annuli_cfg: &annuli_config::AnnuliConfig,
 ) -> Result<String, String> {
+    // 遠端記憶啟用中：長期記憶 store 不換，只更新 annuli client。
+    if state.memory_link.is_some() {
+        let client = if annuli_cfg.is_ready() {
+            Some(Arc::new(
+                mori_core::annuli::AnnuliClient::new(annuli_cfg.to_client_config())
+                    .map_err(|e| format!("build annuli client: {e:#}"))?,
+            ))
+        } else {
+            None
+        };
+        *state.annuli.write() = client;
+        return Ok("reloaded: 長期記憶走遠端記憶服務，store 不變".to_string());
+    }
     if annuli_cfg.is_ready() {
         let client = mori_core::annuli::AnnuliClient::new(annuli_cfg.to_client_config())
             .map_err(|e| format!("build annuli client: {e:#}"))?;
@@ -2789,10 +2822,13 @@ async fn annuli_quick_enable(
     let client = mori_core::annuli::AnnuliClient::new(annuli_cfg.to_client_config())
         .map_err(|e| format!("build annuli client: {e:#}"))?;
     let client = Arc::new(client);
-    let store: Arc<dyn mori_core::memory::MemoryStore> = Arc::new(
-        mori_core::memory::annuli::AnnuliMemoryStore::new(client.clone()),
-    );
-    *state.memory.write() = store;
+    // 遠端記憶啟用中就不換長期記憶 store。
+    if state.memory_link.is_none() {
+        let store: Arc<dyn mori_core::memory::MemoryStore> = Arc::new(
+            mori_core::memory::annuli::AnnuliMemoryStore::new(client.clone()),
+        );
+        *state.memory.write() = store;
+    }
     *state.annuli.write() = Some(client.clone());
 
     // 4. supervisor 對齊 config(共用 helper,enable→啟動 / disable→殺 child)
@@ -4724,6 +4760,15 @@ async fn run_agent_pipeline(
                 });
             }
 
+            // 遠端記憶：把這一輪對話記成一筆紀錄。只在線上時送，離線時不寫；
+            // 使用者與回覆各截 2000 字。不擋介面，失敗也不重送。
+            if let Some(link) = state.memory_link.clone() {
+                let body = mori_core::memory::fallback::format_episode(&transcript, &response);
+                tokio::spawn(async move {
+                    link.log_episode(&body).await;
+                });
+            }
+
             // Phase 3D:agent response 完成 → 若 tts.enabled,背景 spawn edge-tts
             // 念出 response。預設 OFF,user 在 Config tab 主動 enable 才會講話。
             // 不擋 UI update — speak_async 立刻 return,實際合成 + 播放在 tokio task。
@@ -6187,55 +6232,8 @@ fn main() {
         .map(annuli_config::AnnuliConfig::load)
         .unwrap_or_default();
 
-    // Startup auto-detect:user 從沒設過 annuli + runtime 在 ~/mori-universe/annuli/
-    // → 自動寫 sane defaults 進 config + 開 annuli。**只在 config 完全沒 annuli 段
-    // 時觸發**(尊重 user 明示 disabled 的設定);第二次跑就走正常 load path。
-    let annuli_section_present = config_path
-        .as_deref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .map(|v| v.get("annuli").is_some())
-        .unwrap_or(false);
-    if !annuli_section_present && annuli_runtime_installed() {
-        if let Some(cfg_path) = &config_path {
-            let default_uid = pick_annuli_user_id_default(cfg_path);
-            let token = read_annuli_env_soul_token().unwrap_or_else(generate_soul_token);
-            if let Err(e) = sync_annuli_env_soul_token(&token) {
-                tracing::warn!(error = %e, "annuli auto-detect: sync .env token failed");
-            }
-            let mut json: serde_json::Value = std::fs::read_to_string(cfg_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_else(|| serde_json::json!({}));
-            if let Some(obj) = json.as_object_mut() {
-                obj.insert(
-                    "annuli".to_string(),
-                    serde_json::json!({
-                        "enabled": true,
-                        "endpoint": "http://localhost:5000",
-                        "spirit_name": "mori",
-                        "user_id": default_uid,
-                        "soul_token": token,
-                    }),
-                );
-                if let Ok(text) = serde_json::to_string_pretty(&json) {
-                    match std::fs::write(cfg_path, text) {
-                        Ok(()) => tracing::info!(
-                            path = %cfg_path.display(),
-                            user_id = %default_uid,
-                            "annuli auto-detect: 寫進 default config(從沒設過 + runtime 在)"
-                        ),
-                        Err(e) => tracing::warn!(
-                            error = %e,
-                            path = %cfg_path.display(),
-                            "annuli auto-detect: 寫 config 失敗,跳過"
-                        ),
-                    }
-                }
-            }
-            annuli_cfg = annuli_config::AnnuliConfig::load(cfg_path);
-        }
-    }
+    // 以前這裡會「偵測到 annuli runtime 就自動寫設定並啟用」。annuli 已封存，
+    // 不再自動啟用；要用的人在設定裡明確打開（Annuli 分頁的一鍵啟用仍在）。
     if annuli_cfg.enabled && annuli_cfg.soul_token.trim().is_empty() && annuli_runtime_installed() {
         if let Some(cfg_path) = &config_path {
             if ensure_annuli_config_soul_token(cfg_path).is_some() {
@@ -6286,10 +6284,55 @@ fn main() {
     // ~/.mori/config.json 有 `annuli.enabled=true` 且 endpoint / spirit / user_id
     // 都齊 → 用 AnnuliMemoryStore(走 HTTP),同時 state.annuli 也持有 client 給
     // 對話事件 fire-and-forget + hotkey 觸發 /sleep 用。否則 fallback LocalMarkdown。
+    //
+    // 選用順序：`memory_remote` 就緒 → 遠端記憶（連不上時退回本機 Markdown）；
+    // 否則 annuli 就緒 → 照舊；否則本機 Markdown。
+    let memory_remote_cfg = config_path
+        .as_deref()
+        .map(memory_remote_config::MemoryRemoteConfig::load)
+        .unwrap_or_default();
+    let memory_link: Option<Arc<mori_core::memory::fallback::FallbackMemoryStore>> =
+        if memory_remote_cfg.is_ready() {
+            let local = LocalMarkdownMemoryStore::default_root()
+                .and_then(LocalMarkdownMemoryStore::new);
+            let remote = mori_core::memory::remote::RemoteMemoryStore::new(
+                memory_remote_cfg.to_remote_config(),
+            );
+            match (remote, local) {
+                (Ok(remote), Ok(local)) => {
+                    tracing::info!("remote memory store enabled（連不上時退回本機 Markdown）");
+                    Some(Arc::new(mori_core::memory::fallback::FallbackMemoryStore::new(
+                        Arc::new(remote),
+                        Arc::new(local),
+                    )))
+                }
+                (remote, local) => {
+                    // 只記哪一邊失敗，不印設定內容
+                    tracing::warn!(
+                        remote_ok = remote.is_ok(),
+                        local_ok = local.is_ok(),
+                        "remote memory store 建立失敗，改用原本的選用順序",
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
     let (memory, annuli_client): (
         Arc<dyn mori_core::memory::MemoryStore>,
         Option<Arc<mori_core::annuli::AnnuliClient>>,
-    ) = if annuli_cfg.is_ready() {
+    ) = if let Some(link) = &memory_link {
+        // annuli client 照設定保留（對話事件、/sleep 熱鍵仍可用），只是長期記憶不走它。
+        let client = if annuli_cfg.is_ready() {
+            mori_core::annuli::AnnuliClient::new(annuli_cfg.to_client_config())
+                .ok()
+                .map(Arc::new)
+        } else {
+            None
+        };
+        (link.clone(), client)
+    } else if annuli_cfg.is_ready() {
         tracing::info!(
             endpoint = %annuli_cfg.endpoint,
             spirit = %annuli_cfg.spirit_name,
@@ -6326,6 +6369,7 @@ fn main() {
         groq_api_key: Mutex::new(None),
         memory: parking_lot::RwLock::new(memory),
         annuli: parking_lot::RwLock::new(annuli_client),
+        memory_link,
         annuli_supervisor: Mutex::new(None),
         conversation: Mutex::new(Vec::new()),
         mode: Mutex::new(read_startup_mode()),
@@ -6488,6 +6532,7 @@ fn main() {
             annuli_commands::annuli_trigger_sleep,
             annuli_reload,
             memory_search,
+            memory_status,
             skills_list,
             self_dev_preflight_deps,
             deps_list,
@@ -7016,6 +7061,31 @@ fn main() {
                 tracing::info!(state = sup.info.state, reason = %sup.info.reason, "annuli supervisor settled");
                 *state_for_supervisor.annuli_supervisor.lock() = Some(sup);
             });
+
+            // ── 遠端記憶：連線探測＋狀態通知 ─────
+            // 啟動先探測一次，之後離線時每 30 秒再探測，成功才回到線上。
+            // 狀態一變就通知前端（`memory-status-changed`）並記一筆事件；
+            // 事件只有走哪裡、有沒有離線、原因代碼，不含任何記憶內容。
+            if let Some(link) = state_for_setup.memory_link.clone() {
+                let mut rx = link.subscribe();
+                let app_for_memory = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    while rx.changed().await.is_ok() {
+                        let status = rx.borrow_and_update().clone();
+                        mori_core::event_log::append(serde_json::json!({
+                            "kind": "memory_status_changed",
+                            "backend": status.backend,
+                            "offline": status.offline,
+                            "reason": status.reason,
+                        }));
+                        let _ = app_for_memory.emit("memory-status-changed", &status);
+                    }
+                });
+                tauri::async_runtime::spawn(mori_core::memory::fallback::run_probe_loop(
+                    Arc::downgrade(&link),
+                    mori_core::memory::fallback::PROBE_INTERVAL,
+                ));
+            }
 
             // ── Ollama warm-up(僅當 provider=ollama)─────
             // qwen3:8b 5.2GB 在 Intel CPU 沒 GPU 加速首次載入可能要分鐘級。

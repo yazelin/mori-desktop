@@ -74,6 +74,10 @@ pub enum RemoteError {
     /// 金鑰不對或沒帶（401）。
     #[error("記憶服務不認得這台裝置的金鑰")]
     Unauthorized,
+    /// 伺服器認得金鑰，但這台裝置沒有對應的說話者或沒有這個權限（403）。
+    /// 這是設定問題，重試沒用；要顯示給使用者看。
+    #[error("記憶服務不讓這台裝置用（{0}）")]
+    Forbidden(String),
     /// 伺服器正忙（503），稍後再試。
     #[error("記憶服務正忙")]
     Busy,
@@ -83,10 +87,13 @@ pub enum RemoteError {
 }
 
 impl RemoteError {
-    /// 這個錯誤代表「現在連不上、該改用本機」：連不到、金鑰不對、正忙。
-    /// `Rejected` 是這一次請求本身的問題，服務還在，不算離線。
+    /// 這個錯誤代表「現在用不了遠端、該改用本機」：連不到、金鑰不對、
+    /// 裝置沒有權限、正忙。`Rejected` 是這一次請求本身的問題，服務還在，不算離線。
     pub fn means_offline(&self) -> bool {
-        matches!(self, Self::Unreachable(_) | Self::Unauthorized | Self::Busy)
+        matches!(
+            self,
+            Self::Unreachable(_) | Self::Unauthorized | Self::Forbidden(_) | Self::Busy
+        )
     }
 
     /// 寫入可以重試一次的錯誤。
@@ -242,6 +249,7 @@ impl RemoteMemoryStore {
         }
         Err(match status {
             StatusCode::UNAUTHORIZED => RemoteError::Unauthorized,
+            StatusCode::FORBIDDEN => RemoteError::Forbidden(error_message(&text)),
             StatusCode::SERVICE_UNAVAILABLE => RemoteError::Busy,
             _ => RemoteError::Rejected {
                 status: status.as_u16(),
@@ -599,6 +607,25 @@ mod tests {
         assert!(matches!(remote_err(&err), RemoteError::Rejected { status: 500, .. }));
     }
 
+    /// 404（事實不存在或看不到）、408（讀取逾時）、413（本文太大）都是這一次請求的問題：
+    /// 不重試，也不算離線。
+    #[tokio::test]
+    async fn write_4xx_is_rejected_without_retry_and_not_offline() {
+        for status in [404u16, 408, 413] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/invalidate"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(json!({ "error": "找不到這筆事實" })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let err = store_for(&server).delete("fact-missing").await.unwrap_err();
+            let e = remote_err(&err);
+            assert!(matches!(e, RemoteError::Rejected { status: s, .. } if *s == status));
+            assert!(!e.means_offline());
+        }
+    }
+
     #[tokio::test]
     async fn read_does_not_retry() {
         let server = MockServer::start().await;
@@ -631,6 +658,36 @@ mod tests {
         let err = store.read_index().await.unwrap_err();
         assert!(matches!(remote_err(&err), RemoteError::Unauthorized));
         assert!(matches!(store.health().await, Err(RemoteError::Unauthorized)));
+    }
+
+    /// 403：裝置沒有對應的說話者。設定問題，不重試，退回本機。
+    #[tokio::test]
+    async fn forbidden_is_not_retried_and_means_offline() {
+        let server = MockServer::start().await;
+        for p in ["/remember", "/recall"] {
+            Mock::given(method("POST"))
+                .and(path(p))
+                .respond_with(
+                    ResponseTemplate::new(403).set_body_json(json!({ "error": "這台裝置沒有對應的說話者" })),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/persona"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({ "error": "這台裝置沒有對應的說話者" })))
+            .mount(&server)
+            .await;
+        let store = store_for(&server);
+
+        let err = store.write(memory("a", "b")).await.unwrap_err();
+        let e = remote_err(&err);
+        assert!(matches!(e, RemoteError::Forbidden(m) if m == "這台裝置沒有對應的說話者"));
+        assert!(e.means_offline());
+        let err = store.read_index().await.unwrap_err();
+        assert!(matches!(remote_err(&err), RemoteError::Forbidden(_)));
+        assert!(matches!(store.fetch_persona().await, Err(RemoteError::Forbidden(_))));
     }
 
     #[tokio::test]

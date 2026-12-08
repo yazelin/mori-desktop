@@ -61,6 +61,8 @@
     "no_match": "沒有符合篩選的 event"
   },
   "annuli_tab": {
+    "archived_badge": "已封存",
+    "archived_badge_title": "Annuli 已封存，不再是預設的長期記憶；既有設定仍可使用。",
     "title_unconfigured": "Annuli",
     "unconfigured_hint": "Annuli 整合**還沒接** — 走本機 ~/.mori/memory/ fallback。接上 annuli HTTP service 後，Mori 就會把 SOUL / MEMORY / events / rings 都讀寫到 vault。",
     "go_config": "去 Config 設定 Annuli",
@@ -181,6 +183,16 @@
     "key_cancel": "取消"
   },
   "chat_panel": {
+    "memory_offline_badge": "長期記憶離線",
+    "memory_offline_badge_title": "現在用不了記憶服務，這段時間的記憶只存在本機，恢復連線後不會自動送回去。原因請看系統狀態的「長期記憶」。",
+    "memory_status_label": "長期記憶",
+    "memory_status_unknown": "…",
+    "memory_status_remote": "已連線（記憶服務）",
+    "memory_status_local": "本機",
+    "memory_status_offline_unreachable": "離線（連不到記憶服務，暫存本機）",
+    "memory_status_offline_unauthorized": "離線（金鑰不被接受，請檢查配對設定；暫存本機）",
+    "memory_status_offline_forbidden": "離線（記憶服務沒有把這台裝置對到說話者，請檢查配對設定；暫存本機）",
+    "memory_status_offline_busy": "離線（記憶服務正忙，暫存本機）",
     "wake_title": "醒醒(回對話模式)",
     "sleep_title": "進休眠(關麥克風)",
     "clear_title": "清掉本次對話歷史(長期記憶不動)",

@@ -61,6 +61,8 @@
     "no_match": "No events match the filter"
   },
   "annuli_tab": {
+    "archived_badge": "Archived",
+    "archived_badge_title": "Annuli is archived and no longer the default long-term memory. Existing setups keep working.",
     "title_unconfigured": "Annuli",
     "unconfigured_hint": "Annuli integration **is not wired up** — falling back to local ~/.mori/memory/. Once an annuli HTTP service is connected, Mori reads / writes SOUL / MEMORY / events / rings through the vault.",
     "go_config": "Configure Annuli in Config",
@@ -181,6 +183,16 @@
     "key_cancel": "cancel"
   },
   "chat_panel": {
+    "memory_offline_badge": "Long-term memory offline",
+    "memory_offline_badge_title": "The memory service can't be used right now. Memories written now stay on this device and are not sent back automatically after reconnecting. See \"memory\" in system status for the reason.",
+    "memory_status_label": "memory",
+    "memory_status_unknown": "…",
+    "memory_status_remote": "connected (memory service)",
+    "memory_status_local": "local",
+    "memory_status_offline_unreachable": "offline (memory service unreachable, saving locally)",
+    "memory_status_offline_unauthorized": "offline (device key rejected — check pairing; saving locally)",
+    "memory_status_offline_forbidden": "offline (the memory service has no speaker mapped to this device — check pairing; saving locally)",
+    "memory_status_offline_busy": "offline (memory service busy, saving locally)",
     "wake_title": "Wake up (back to chat mode)",
     "sleep_title": "Sleep (mute mic)",
     "clear_title": "Clear current chat history (long-term memory unchanged)",

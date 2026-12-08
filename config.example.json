@@ -107,6 +107,14 @@
     "x11_shape_radius": 16
   },
 
+  "memory_remote": {
+    "_comment": "長期記憶改接你自己架的記憶服務。enabled、endpoint、token 三欄都有值才會啟用；連不上時退回本機 Markdown，畫面會顯示「長期記憶離線」。endpoint 換成你的記憶服務位址，token 是那台服務發給這台裝置的金鑰，不要提交到版本庫。",
+    "enabled": false,
+    "endpoint": "http://YOUR-MEMORY-HOST:8791",
+    "token": "",
+    "timeout_secs": 10
+  },
+
   "annuli": {
     "enabled": false,
     "endpoint": "http://127.0.0.1:5000",
