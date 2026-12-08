@@ -106,7 +106,7 @@ impl WindowsPasteController {
 }
 
 /// 貼上後等多久再還原剪貼簿。目標程式收到 Ctrl+V 後才會去讀剪貼簿,太早還原
-/// 會貼到舊內容。競品實測約 1.2 秒才完成,這裡取 700ms 再加 SendInput 本身的時間。
+/// 會貼到舊內容。700ms 是估計值,再加上 SendInput 本身的時間。
 const CLIPBOARD_RESTORE_DELAY_MS: u64 = 700;
 
 /// 備份上限。複製了超大圖片時不備份超過這個量,避免貼上前卡住。
