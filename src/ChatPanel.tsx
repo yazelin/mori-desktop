@@ -21,6 +21,7 @@ type FallbackSystemMessage = {
 };
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { memoryStatusLabelKey, showMemoryOfflineBadge, type MemoryLinkStatus } from "./memoryStatus";
 
 type SkillCallSummary = {
   name: string;
@@ -125,6 +126,8 @@ function ChatPanel() {
   const [hasKey, setHasKey] = useState<boolean | null>(null);
   const [coreVersion, setCoreVersion] = useState("");
   const [sessionType, setSessionType] = useState<string>("");
+  // 長期記憶走遠端還是本機、有沒有離線（後端狀態一變就推）
+  const [memoryStatus, setMemoryStatus] = useState<MemoryLinkStatus | null>(null);
   const [lastContext, setLastContext] = useState<{
     clipboard?: string | null;
     selected_text?: string | null;
@@ -152,6 +155,7 @@ function ChatPanel() {
     invoke<boolean>("has_groq_key").then(setHasKey).catch(() => {});
     invoke<BuildInfo>("build_info").then(setBuildInfo).catch(() => {});
     invoke<string>("linux_session_type").then(setSessionType).catch(() => {});
+    invoke<MemoryLinkStatus>("memory_status").then(setMemoryStatus).catch(() => {});
     const refreshProvider = () => {
       invoke<ChatProviderInfo>("chat_provider_info")
         .then((info) => {
@@ -188,6 +192,9 @@ function ChatPanel() {
       refreshProvider();
     });
     const unlistenAudio = listen<number>("audio-level", (e) => setAudioLevel(e.payload));
+    const unlistenMemory = listen<MemoryLinkStatus>("memory-status-changed", (e) =>
+      setMemoryStatus(e.payload),
+    );
     const unlistenWarmup = listen<WarmupState>("ollama-warmup", (e) => setWarmup(e.payload));
     const unlistenCtx = listen<typeof lastContext>("context-captured", (e) =>
       setLastContext(e.payload),
@@ -213,6 +220,7 @@ function ChatPanel() {
       unlistenPhase.then((f) => f());
       unlistenMode.then((f) => f());
       unlistenAudio.then((f) => f());
+      unlistenMemory.then((f) => f());
       unlistenWarmup.then((f) => f());
       unlistenCtx.then((f) => f());
       unlistenSys.then((f) => f());
@@ -282,6 +290,16 @@ function ChatPanel() {
           {chatProvider && (
             <span className="mori-chat-mode-provider">
               · {chatProvider.name} · {chatProvider.model}
+            </span>
+          )}
+          {/* 設了遠端記憶但現在連不上：這段時間的記憶只存在本機 */}
+          {showMemoryOfflineBadge(memoryStatus) && (
+            <span
+              className="mori-pill-badge tone-warning"
+              style={{ marginLeft: 8 }}
+              title={t("chat_panel.memory_offline_badge_title")}
+            >
+              {t("chat_panel.memory_offline_badge")}
             </span>
           )}
           {/* Phase 6 polish A:provider preflight 警告 — CLI binary 沒裝紅 chip。
@@ -457,6 +475,7 @@ function ChatPanel() {
                 lastContext={lastContext}
                 convLength={conv.length}
                 sessionType={sessionType}
+                memoryStatus={memoryStatus}
               />
             </div>
           </div>
@@ -541,6 +560,7 @@ function StatusRows({
   lastContext,
   convLength,
   sessionType,
+  memoryStatus,
 }: {
   coreVersion: string;
   buildInfo: BuildInfo | null;
@@ -550,6 +570,7 @@ function StatusRows({
   lastContext: { clipboard?: string | null; selected_text?: string | null } | null;
   convLength: number;
   sessionType: string;
+  memoryStatus: MemoryLinkStatus | null;
 }) {
   const { t } = useTranslation();
   // Mori 偵測到的 session type → 對應的 hotkey path,讓使用者報 bug 時
@@ -619,6 +640,7 @@ function StatusRows({
             : "..."
         }
       />
+      <Row label={t("chat_panel.memory_status_label")} value={t(memoryStatusLabelKey(memoryStatus))} />
       <Row label="history" value={`${convLength} msgs`} />
       <Row
         label="clipboard"

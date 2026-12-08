@@ -107,6 +107,18 @@
     "x11_shape_radius": 16
   },
 
+  "memory_remote": {
+    "_comment": "長期記憶改接你自己架的記憶服務。enabled、endpoint、token 三欄都有值才會啟用；連不上時退回本機 Markdown，畫面會顯示「長期記憶離線」。endpoint 換成你的記憶服務位址，token 是那台服務發給這台裝置的金鑰，不要提交到版本庫。timeout_secs 是寫入的逾時（預設 10 秒），read_timeout_secs 是讀取的逾時（預設 3 秒）。",
+    "_comment_log_episodes": "log_episodes 預設 false。改成 true 之後，帶人設的對話模式（frontmatter include_persona: true）每一輪都會把「你說的話（逐字稿，可能含你選取的文字或剪貼簿內容）」與「Mori 的回應」上傳到記憶服務，各最多 2000 字，只在遠端在線上時送。不想上傳就保持 false。",
+    "_comment_security": "http:// 的 endpoint 會用明文送金鑰與記憶內容，只建議用在本機或已加密的私有網路；跨網路請用 https://。金鑰存在 config.json，Unix 上存設定時會把檔案設成只有自己能讀寫，Windows 沒有另外收緊。",
+    "enabled": false,
+    "endpoint": "http://YOUR-MEMORY-HOST:8791",
+    "token": "",
+    "timeout_secs": 10,
+    "read_timeout_secs": 3,
+    "log_episodes": false
+  },
+
   "annuli": {
     "enabled": false,
     "endpoint": "http://127.0.0.1:5000",

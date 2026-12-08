@@ -2,6 +2,7 @@
 # 展示自訂 shell_skills — 把 gh / docker / 任何 CLI 變 Mori 能力,不用改 Rust
 provider: codex-bash
 enable_file_include: true
+include_persona: true       # 對話類模式：提示詞開頭帶完整人設（SOUL.md、USER.md）；純工具類模式不要開
 enable_read_skill: true
 shell_skills:
   - name: gh_pr_list

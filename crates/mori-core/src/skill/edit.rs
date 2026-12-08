@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::context::Context;
-use crate::memory::MemoryStore;
+use crate::memory::remote::{REMOTE_EXPIRED_FACT_TYPE, REMOTE_FACT_TYPE};
+use crate::memory::{MemoryStore, MemoryType, WriteNote};
 use super::{Skill, SkillOutput};
 
 /// 編輯既有記憶的內容(保留 name / type,只換 body / description)。
@@ -97,15 +98,49 @@ impl Skill for EditMemorySkill {
         }
         existing.last_used = chrono::Utc::now();
 
-        self.memory
-            .write(existing.clone())
+        let old_id = existing.id.clone();
+        // 已失效的事實不能再被取代（伺服器也會回 404）：直接另存成新的一筆，不帶 supersedes
+        let was_expired =
+            matches!(&existing.memory_type, MemoryType::Other(t) if t == REMOTE_EXPIRED_FACT_TYPE);
+        if was_expired {
+            existing.id = format!("expired-{old_id}");
+            existing.memory_type = MemoryType::Other(REMOTE_FACT_TYPE.into());
+        }
+        let outcome = self
+            .memory
+            .write_with_outcome(existing.clone())
             .await
-            .context("memory store write")?;
+            .map_err(|e| anyhow!("memory store write: {e:#}"))?;
+        // 寫完要用新的 id（遠端取代舊事實後 id 會變）；同一段對話接著再改才不會撞上已作廢的那筆
+        let new_id = outcome.new_id.clone().unwrap_or_else(|| old_id.clone());
+
+        let mut message = format!("好,把「{}」更新了", existing.name);
+        match outcome.note {
+            Some(WriteNote::SupersededMissing) => {
+                message = format!("好,「{}」已存好：原記憶已被更新或不存在，已另存為新的一筆", existing.name);
+            }
+            Some(WriteNote::SavedLocally) => {
+                message = format!("好,「{}」遠端暫時寫不進去，已先存在本機", existing.name);
+            }
+            None if was_expired => {
+                message = format!("好,「{}」原本那筆已失效，已另存為新的一筆", existing.name);
+            }
+            None if old_id.starts_with("entity-") => {
+                message = format!("好,「{}」已記下。這類編輯會新增一筆，舊的仍在", existing.name);
+            }
+            None => {}
+        }
+
+        let hint = outcome.same_kind_hint();
+        if !hint.is_empty() {
+            message.push_str(&format!("。{hint}"));
+        }
 
         Ok(SkillOutput {
-            user_message: format!("好,把「{}」更新了", existing.name),
+            user_message: message,
             data: Some(serde_json::json!({
-                "id": existing.id,
+                "id": new_id,
+                "previous_id": old_id,
                 "name": existing.name,
                 "updated": true,
             })),

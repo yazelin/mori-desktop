@@ -8,7 +8,7 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::context::Context;
-use crate::memory::{Memory, MemoryStore, MemoryType};
+use crate::memory::{Memory, MemoryStore, MemoryType, WriteNote};
 use super::{slugify, Skill, SkillOutput};
 
 /// 把使用者告訴 Mori 的事寫進長期記憶(`~/.mori/memory/<id>.md`)。
@@ -101,13 +101,28 @@ impl Skill for RememberSkill {
             body: content,
         };
 
-        self.memory
-            .write(memory)
+        let outcome = self
+            .memory
+            .write_with_outcome(memory)
             .await
             .context("memory store write")?;
+        // 遠端記憶：回給 LLM 的 id 是伺服器的 `fact-…`（之後 edit、forget 才找得到）；
+        // 存本機備案時是 `local-…`；單純本機 store 就是 slug。
+        let id = outcome.new_id.clone().unwrap_or(id);
+
+        let mut message = match outcome.note {
+            Some(WriteNote::SavedLocally) => {
+                format!("好,「{title}」遠端暫時寫不進去，已先存在本機")
+            }
+            _ => format!("好,我記下了:「{title}」"),
+        };
+        let hint = outcome.same_kind_hint();
+        if !hint.is_empty() {
+            message.push_str(&format!("。{hint}"));
+        }
 
         Ok(SkillOutput {
-            user_message: format!("好,我記下了:「{title}」"),
+            user_message: message,
             data: Some(serde_json::json!({ "id": id })),
         })
     }

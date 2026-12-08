@@ -5,6 +5,7 @@ mod action_skills;
 mod annuli_commands;
 mod annuli_config;
 mod annuli_supervisor;
+mod memory_remote_config;
 mod body_registry;
 mod character_pack;
 mod context_provider;
@@ -22,6 +23,7 @@ mod mcp_cmd;
 mod cue_state;
 mod notification_config;
 mod permission_broker;
+mod persona_cache;
 #[cfg(target_os = "linux")]
 mod portal_hotkey;
 mod recording;
@@ -138,6 +140,9 @@ pub struct AppState {
     /// Ctrl+Alt+Z hotkey 觸發 /sleep。None 表示沒接 annuli。
     /// C:同 memory,RwLock 包起來支援 hot reload。
     pub annuli: parking_lot::RwLock<Option<Arc<mori_core::annuli::AnnuliClient>>>,
+    /// 遠端記憶（`memory_remote` 就緒時才有）。跟 `memory` 是同一個 store，
+    /// 另外留一份具體型別，給狀態顯示、連線探測與對話紀錄用。
+    pub memory_link: Option<Arc<mori_core::memory::fallback::FallbackMemoryStore>>,
     /// D-1: annuli 子 process supervisor。啟動時 spawn task 寫進去,持有 Child
     /// handle(kill_on_drop)。Some 之後就 own 那個 python process,app 退出時
     /// 子 process 跟著掛。`info` 給 status command 回報「我們有沒有 spawn / 為什麼」。
@@ -194,6 +199,14 @@ impl AppState {
     /// 拿 annuli client 的 snapshot(若有設且 enabled)。
     pub fn annuli_handle(&self) -> Option<Arc<mori_core::annuli::AnnuliClient>> {
         self.annuli.read().clone()
+    }
+
+    /// 長期記憶現在走哪裡。沒設遠端時固定回「本機、沒離線」。
+    pub fn memory_link_status(&self) -> mori_core::memory::fallback::MemoryLinkStatus {
+        match &self.memory_link {
+            Some(link) => link.status(),
+            None => mori_core::memory::fallback::MemoryLinkStatus::local_only(),
+        }
     }
 
     fn set_phase(&self, app: &AppHandle, new_phase: Phase) {
@@ -1464,7 +1477,9 @@ fn config_write(
     // Validate JSON parses before write,不然容易把 config.json 寫壞
     serde_json::from_str::<serde_json::Value>(&text).map_err(|e| format!("invalid JSON: {e}"))?;
     let path = mori_dir().join("config.json");
-    std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+    // 裡面有遠端記憶的金鑰時（Unix）寫成 0600；沒有金鑰時跟原本的 std::fs::write 一樣。
+    memory_remote_config::write_config_file(&path, &text)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     // 5P-4: 廣播 config 變動,讓 FloatingMori 等 window 重讀(目前主要給 floating
     // section 的 animated / wander toggle 即時生效用)
     let _ = app.emit("config-changed", ());
@@ -1914,6 +1929,14 @@ async fn memory_delete(state: tauri::State<'_, Arc<AppState>>, id: String) -> Re
         .delete(&id)
         .await
         .map_err(|e| format!("delete: {e}"))
+}
+
+/// 長期記憶現在走遠端還是本機、有沒有離線。
+#[tauri::command]
+fn memory_status(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> mori_core::memory::fallback::MemoryLinkStatus {
+    state.memory_link_status()
 }
 
 /// 5L-5: 全文搜尋 memory(name / description / body 都搜)。
@@ -2428,6 +2451,19 @@ fn apply_annuli_config_to_state(
     state: &AppState,
     annuli_cfg: &annuli_config::AnnuliConfig,
 ) -> Result<String, String> {
+    // 遠端記憶啟用中：長期記憶 store 不換，只更新 annuli client。
+    if state.memory_link.is_some() {
+        let client = if annuli_cfg.is_ready() {
+            Some(Arc::new(
+                mori_core::annuli::AnnuliClient::new(annuli_cfg.to_client_config())
+                    .map_err(|e| format!("build annuli client: {e:#}"))?,
+            ))
+        } else {
+            None
+        };
+        *state.annuli.write() = client;
+        return Ok("reloaded: 長期記憶走遠端記憶服務，store 不變".to_string());
+    }
     if annuli_cfg.is_ready() {
         let client = mori_core::annuli::AnnuliClient::new(annuli_cfg.to_client_config())
             .map_err(|e| format!("build annuli client: {e:#}"))?;
@@ -2789,10 +2825,13 @@ async fn annuli_quick_enable(
     let client = mori_core::annuli::AnnuliClient::new(annuli_cfg.to_client_config())
         .map_err(|e| format!("build annuli client: {e:#}"))?;
     let client = Arc::new(client);
-    let store: Arc<dyn mori_core::memory::MemoryStore> = Arc::new(
-        mori_core::memory::annuli::AnnuliMemoryStore::new(client.clone()),
-    );
-    *state.memory.write() = store;
+    // 遠端記憶啟用中就不換長期記憶 store。
+    if state.memory_link.is_none() {
+        let store: Arc<dyn mori_core::memory::MemoryStore> = Arc::new(
+            mori_core::memory::annuli::AnnuliMemoryStore::new(client.clone()),
+        );
+        *state.memory.write() = store;
+    }
     *state.annuli.write() = Some(client.clone());
 
     // 4. supervisor 對齊 config(共用 helper,enable→啟動 / disable→殺 child)
@@ -4169,7 +4208,12 @@ async fn run_agent_pipeline(
     };
 
     let chat_result: anyhow::Result<(String, Vec<SkillCallSummary>)> = async {
-        let memory_index = memory.read_index_as_context().await.unwrap_or_default();
+        // 遠端記憶：讀取失敗（含伺服器回 500 這類 Rejected）不靜默變成空索引，
+        // 記一行 warn（只有固定代碼與狀態碼）並退回本機索引；沒設遠端時行為不變。
+        let memory_index = match &state.memory_link {
+            Some(link) => link.read_index_context_for_agent().await,
+            None => memory.read_index_as_context().await.unwrap_or_default(),
+        };
         // 5G-8: 預處理 #file: 引用（profile.frontmatter.enable_file_include=true 才生效）
         let body_expanded = mori_core::agent_profile::preprocess_file_includes(
             &agent_profile.body,
@@ -4192,14 +4236,24 @@ async fn run_agent_pipeline(
             };
             (default_vault_root(), spirit)
         };
-        let soul_text = vault_root_opt
-            .as_deref()
-            .and_then(|root| load_soul_content(root, &spirit_name_for_wiki));
-        let mut system_prompt = if body_expanded.trim().is_empty() {
-            build_system_prompt(soul_text.as_deref(), &memory_index, &ctx)
-        } else {
-            format!("{}\n\n---\n\n{}", body_expanded, context_section)
-        };
+        // 人設來源：`memory_remote` 啟用時是「遠端抓回來的快取 → 本機 vault 的 identity/」；
+        // 沒啟用（或已關掉）一律只用本機 vault，不看快取。
+        // 只有 frontmatter 開了 include_persona 的模式會把完整人設放進提示詞；
+        // 沒開的模式提示詞跟原本逐字相同。
+        let persona = persona_for_turn(
+            &state.memory_link,
+            persona_cache::cache_dir().as_deref(),
+            vault_root_opt.as_deref(),
+            &spirit_name_for_wiki,
+        );
+        let mut system_prompt = assemble_system_prompt(
+            persona.as_ref(),
+            agent_profile.frontmatter.include_persona,
+            &body_expanded,
+            &context_section,
+            &memory_index,
+            &ctx,
+        );
 
         // Wave 7 L-mori 記憶之森(Karpathy LLM Wiki pattern)— 把 wiki/index.md
         // 注入 system prompt,讓 LLM 知道 Mori 有哪些累積的 wiki page。需要拉
@@ -4721,6 +4775,17 @@ async fn run_agent_pipeline(
                     {
                         tracing::warn!(error = %e, "annuli POST /events (assistant) failed");
                     }
+                });
+            }
+
+            // 遠端記憶：把這一輪對話記成一筆紀錄。預設不送；設定 memory_remote.log_episodes
+            // 打開、遠端在線上、而且這個模式帶人設，三個條件都成立才送（判斷在 log_turn 裡）。
+            // 使用者與回覆各截 2000 字。不擋介面，失敗也不重送。
+            if let Some(link) = state.memory_link.clone() {
+                let include_persona = agent_profile.frontmatter.include_persona;
+                let (user_text, reply_text) = (transcript.clone(), response.clone());
+                tokio::spawn(async move {
+                    link.log_turn(include_persona, &user_text, &reply_text).await;
                 });
             }
 
@@ -5606,6 +5671,8 @@ pub(crate) fn default_vault_root() -> Option<std::path::PathBuf> {
 ///
 /// 找不到 / 讀失敗 / 空字串 → `None`(caller 自己 fallback,不 panic)。
 /// `vault_root` 抽參數是為了 unit test 可以餵 tempdir。
+// 人設現在經 `persona_cache`（遠端快取 → 本機 identity/）讀；這支只剩測試在用。
+#[cfg(test)]
 fn load_soul_content(vault_root: &std::path::Path, spirit_name: &str) -> Option<String> {
     let path = vault_root
         .join(spirit_name)
@@ -5628,6 +5695,64 @@ fn load_soul_content(vault_root: &std::path::Path, spirit_name: &str) -> Option<
             );
             None
         }
+    }
+}
+
+/// 這一輪用哪份人設：只有遠端記憶啟用（`memory_link` 有值）才看快取，否則只用本機 vault。
+fn persona_for_turn(
+    memory_link: &Option<Arc<mori_core::memory::fallback::FallbackMemoryStore>>,
+    cache_dir: Option<&std::path::Path>,
+    vault_root: Option<&std::path::Path>,
+    spirit: &str,
+) -> Option<mori_core::memory::remote::Persona> {
+    persona_cache::resolve_persona(memory_link.is_some(), cache_dir, vault_root, spirit)
+}
+
+/// 人設背景刷新：全程式共用一個，同一時間最多跑一個，關閉時取消。
+fn persona_refresher() -> &'static Arc<persona_cache::PersonaRefresher> {
+    static R: std::sync::OnceLock<Arc<persona_cache::PersonaRefresher>> = std::sync::OnceLock::new();
+    R.get_or_init(|| Arc::new(persona_cache::PersonaRefresher::new()))
+}
+
+/// 背景抓一次人設更新快取。失敗只記一行、沿用舊快取，不擋任何流程。
+/// log 不印人設內容，也不印錯誤細節。已經有一個在跑就不再開；離線時不重試。
+fn spawn_persona_refresh(link: Arc<mori_core::memory::fallback::FallbackMemoryStore>) {
+    let Some(dir) = persona_cache::cache_dir() else { return };
+    tauri::async_runtime::spawn(async move {
+        // 抓不到（例如伺服器回 500、但狀態仍是線上）會退避重試幾次，不用等到重啟
+        let remote = link.remote().clone();
+        let online = link.clone();
+        persona_refresher()
+            .run(
+                &remote,
+                &dir,
+                8,
+                mori_core::memory::fallback::ProbeBackoff::new(
+                    mori_core::memory::fallback::PROBE_INTERVAL,
+                    mori_core::memory::fallback::PROBE_MAX_INTERVAL,
+                ),
+                tokio::time::sleep,
+                move || !online.status().offline,
+            )
+            .await;
+    });
+}
+
+/// 組這一輪的系統提示詞：模式內文是空的走內建的 `build_system_prompt`（用人設的 SOUL，
+/// 不看 `include_persona`、不帶 USER）；否則走 `compose_agent_prompt`。
+fn assemble_system_prompt(
+    persona: Option<&mori_core::memory::remote::Persona>,
+    include_persona: bool,
+    body_expanded: &str,
+    context_section: &str,
+    memory_index: &str,
+    ctx: &MoriContext,
+) -> String {
+    if body_expanded.trim().is_empty() {
+        let soul_text = persona.map(|p| p.soul.as_str());
+        build_system_prompt(soul_text, memory_index, ctx)
+    } else {
+        persona_cache::compose_agent_prompt(persona, include_persona, body_expanded, context_section)
     }
 }
 
@@ -6187,55 +6312,8 @@ fn main() {
         .map(annuli_config::AnnuliConfig::load)
         .unwrap_or_default();
 
-    // Startup auto-detect:user 從沒設過 annuli + runtime 在 ~/mori-universe/annuli/
-    // → 自動寫 sane defaults 進 config + 開 annuli。**只在 config 完全沒 annuli 段
-    // 時觸發**(尊重 user 明示 disabled 的設定);第二次跑就走正常 load path。
-    let annuli_section_present = config_path
-        .as_deref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .map(|v| v.get("annuli").is_some())
-        .unwrap_or(false);
-    if !annuli_section_present && annuli_runtime_installed() {
-        if let Some(cfg_path) = &config_path {
-            let default_uid = pick_annuli_user_id_default(cfg_path);
-            let token = read_annuli_env_soul_token().unwrap_or_else(generate_soul_token);
-            if let Err(e) = sync_annuli_env_soul_token(&token) {
-                tracing::warn!(error = %e, "annuli auto-detect: sync .env token failed");
-            }
-            let mut json: serde_json::Value = std::fs::read_to_string(cfg_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_else(|| serde_json::json!({}));
-            if let Some(obj) = json.as_object_mut() {
-                obj.insert(
-                    "annuli".to_string(),
-                    serde_json::json!({
-                        "enabled": true,
-                        "endpoint": "http://localhost:5000",
-                        "spirit_name": "mori",
-                        "user_id": default_uid,
-                        "soul_token": token,
-                    }),
-                );
-                if let Ok(text) = serde_json::to_string_pretty(&json) {
-                    match std::fs::write(cfg_path, text) {
-                        Ok(()) => tracing::info!(
-                            path = %cfg_path.display(),
-                            user_id = %default_uid,
-                            "annuli auto-detect: 寫進 default config(從沒設過 + runtime 在)"
-                        ),
-                        Err(e) => tracing::warn!(
-                            error = %e,
-                            path = %cfg_path.display(),
-                            "annuli auto-detect: 寫 config 失敗,跳過"
-                        ),
-                    }
-                }
-            }
-            annuli_cfg = annuli_config::AnnuliConfig::load(cfg_path);
-        }
-    }
+    // 以前這裡會「偵測到 annuli runtime 就自動寫設定並啟用」。annuli 已封存，
+    // 不再自動啟用；要用的人在設定裡明確打開（Annuli 分頁的一鍵啟用仍在）。
     if annuli_cfg.enabled && annuli_cfg.soul_token.trim().is_empty() && annuli_runtime_installed() {
         if let Some(cfg_path) = &config_path {
             if ensure_annuli_config_soul_token(cfg_path).is_some() {
@@ -6286,10 +6364,58 @@ fn main() {
     // ~/.mori/config.json 有 `annuli.enabled=true` 且 endpoint / spirit / user_id
     // 都齊 → 用 AnnuliMemoryStore(走 HTTP),同時 state.annuli 也持有 client 給
     // 對話事件 fire-and-forget + hotkey 觸發 /sleep 用。否則 fallback LocalMarkdown。
+    //
+    // 選用順序：`memory_remote` 就緒 → 遠端記憶（連不上時退回本機 Markdown）；
+    // 否則 annuli 就緒 → 照舊；否則本機 Markdown。
+    let memory_remote_cfg = config_path
+        .as_deref()
+        .map(memory_remote_config::MemoryRemoteConfig::load)
+        .unwrap_or_default();
+    let memory_link: Option<Arc<mori_core::memory::fallback::FallbackMemoryStore>> =
+        if memory_remote_cfg.is_ready() {
+            let local = LocalMarkdownMemoryStore::default_root()
+                .and_then(LocalMarkdownMemoryStore::new);
+            let remote = mori_core::memory::remote::RemoteMemoryStore::new(
+                memory_remote_cfg.to_remote_config(),
+            );
+            match (remote, local) {
+                (Ok(remote), Ok(local)) => {
+                    tracing::info!("remote memory store enabled（連不上時退回本機 Markdown）");
+                    Some(Arc::new(
+                        mori_core::memory::fallback::FallbackMemoryStore::new(
+                            Arc::new(remote),
+                            Arc::new(local),
+                        )
+                        .with_log_episodes(memory_remote_cfg.log_episodes),
+                    ))
+                }
+                (remote, local) => {
+                    // 只記哪一邊失敗，不印設定內容
+                    tracing::warn!(
+                        remote_ok = remote.is_ok(),
+                        local_ok = local.is_ok(),
+                        "remote memory store 建立失敗，改用原本的選用順序",
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
     let (memory, annuli_client): (
         Arc<dyn mori_core::memory::MemoryStore>,
         Option<Arc<mori_core::annuli::AnnuliClient>>,
-    ) = if annuli_cfg.is_ready() {
+    ) = if let Some(link) = &memory_link {
+        // annuli client 照設定保留（對話事件、/sleep 熱鍵仍可用），只是長期記憶不走它。
+        let client = if annuli_cfg.is_ready() {
+            mori_core::annuli::AnnuliClient::new(annuli_cfg.to_client_config())
+                .ok()
+                .map(Arc::new)
+        } else {
+            None
+        };
+        (link.clone(), client)
+    } else if annuli_cfg.is_ready() {
         tracing::info!(
             endpoint = %annuli_cfg.endpoint,
             spirit = %annuli_cfg.spirit_name,
@@ -6326,6 +6452,7 @@ fn main() {
         groq_api_key: Mutex::new(None),
         memory: parking_lot::RwLock::new(memory),
         annuli: parking_lot::RwLock::new(annuli_client),
+        memory_link,
         annuli_supervisor: Mutex::new(None),
         conversation: Mutex::new(Vec::new()),
         mode: Mutex::new(read_startup_mode()),
@@ -6488,6 +6615,7 @@ fn main() {
             annuli_commands::annuli_trigger_sleep,
             annuli_reload,
             memory_search,
+            memory_status,
             skills_list,
             self_dev_preflight_deps,
             deps_list,
@@ -7017,6 +7145,40 @@ fn main() {
                 *state_for_supervisor.annuli_supervisor.lock() = Some(sup);
             });
 
+            // ── 遠端記憶：連線探測＋狀態通知 ─────
+            // 啟動先探測一次，之後離線時每 30 秒再探測，成功才回到線上。
+            // 狀態一變就通知前端（`memory-status-changed`）並記一筆事件；
+            // 事件只有走哪裡、有沒有離線、原因代碼，不含任何記憶內容。
+            if let Some(link) = state_for_setup.memory_link.clone() {
+                let mut rx = link.subscribe();
+                let app_for_memory = app.handle().clone();
+                let link_for_persona = link.clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut watcher = mori_core::memory::fallback::RecoveryWatcher::default();
+                    while rx.changed().await.is_ok() {
+                        let status = rx.borrow_and_update().clone();
+                        // 離線轉上線：補抓一次人設（啟動時若離線，快取不會停在舊的）
+                        if watcher.observe(&status) {
+                            spawn_persona_refresh(link_for_persona.clone());
+                        }
+                        mori_core::event_log::append(serde_json::json!({
+                            "kind": "memory_status_changed",
+                            "backend": status.backend,
+                            "offline": status.offline,
+                            "reason": status.reason,
+                        }));
+                        let _ = app_for_memory.emit("memory-status-changed", &status);
+                    }
+                });
+                tauri::async_runtime::spawn(mori_core::memory::fallback::run_probe_loop(
+                    Arc::downgrade(&link),
+                    mori_core::memory::fallback::PROBE_INTERVAL,
+                    mori_core::memory::fallback::PROBE_MAX_INTERVAL,
+                ));
+                // 人設：啟動時背景抓一次更新快取（之後離線轉上線時再抓一次，見上面）。
+                spawn_persona_refresh(link.clone());
+            }
+
             // ── Ollama warm-up(僅當 provider=ollama)─────
             // qwen3:8b 5.2GB 在 Intel CPU 沒 GPU 加速首次載入可能要分鐘級。
             // 啟動就背景發一個 1-token chat 觸發 model load,使用者第一次按
@@ -7538,8 +7700,14 @@ fn main() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            // 程式要結束了：取消背景的人設刷新（不再重試、不再打記憶服務）
+            if matches!(event, tauri::RunEvent::Exit) {
+                persona_refresher().cancel();
+            }
+        });
 }
 
 #[cfg(test)]
@@ -7938,6 +8106,83 @@ mod tests {
     //   1. `load_soul_content(vault_root, spirit_name)`:純檔案 I/O,可 mock。
     //   2. `build_system_prompt(soul, memory_index, ctx)`:純組裝,好測試。
     // caller 負責讀 SOUL,build_system_prompt 不碰 disk。
+
+    /// 呼叫端的「遠端沒開就不讀快取」：沒有 memory_link 時用本機 vault，有才用快取。
+    #[test]
+    fn persona_for_turn_ignores_cache_without_remote_link() {
+        use mori_core::memory::fallback::FallbackMemoryStore;
+        use mori_core::memory::remote::{Persona, RemoteMemoryConfig, RemoteMemoryStore};
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("persona.json"),
+            r#"{"soul":"CACHED-SOUL","user":""}"#,
+        )
+        .unwrap();
+        let identity = tmp.path().join("vault").join("mori").join("identity");
+        std::fs::create_dir_all(&identity).unwrap();
+        std::fs::write(identity.join("SOUL.md"), "LOCAL-SOUL").unwrap();
+        let vault = tmp.path().join("vault");
+        let soul = |p: Option<Persona>| p.map(|p| p.soul);
+
+        assert_eq!(
+            soul(persona_for_turn(&None, Some(&cache), Some(&vault), "mori")).as_deref(),
+            Some("LOCAL-SOUL")
+        );
+        let remote = RemoteMemoryStore::new(RemoteMemoryConfig {
+            endpoint: "http://memory.example.invalid:8791".into(),
+            token: "test-token-not-real".into(),
+            timeout: std::time::Duration::from_secs(1),
+            read_timeout: std::time::Duration::from_secs(1),
+        })
+        .unwrap();
+        let local = mori_core::memory::markdown::LocalMarkdownMemoryStore::new(tmp.path().join("mem")).unwrap();
+        let link = Some(Arc::new(FallbackMemoryStore::new(Arc::new(remote), Arc::new(local))));
+        assert_eq!(
+            soul(persona_for_turn(&link, Some(&cache), Some(&vault), "mori")).as_deref(),
+            Some("CACHED-SOUL")
+        );
+    }
+
+    /// main.rs 呼叫點走的路徑（`assemble_system_prompt`）：內文不空、沒開 include_persona 時，
+    /// 提示詞跟加遠端記憶之前逐字相同。期望字串寫死。
+    #[test]
+    fn assemble_without_include_persona_matches_golden_string() {
+        let persona = mori_core::memory::remote::Persona {
+            soul: "SOUL-TEXT".into(),
+            user: "USER-TEXT".into(),
+        };
+        let ctx = empty_mori_ctx();
+        let out = assemble_system_prompt(Some(&persona), false, "模式內文", "情境區段", "索引", &ctx);
+        assert_eq!(out, "模式內文\n\n---\n\n情境區段");
+        // 有開：人設在最前面
+        let on = assemble_system_prompt(Some(&persona), true, "模式內文", "情境區段", "索引", &ctx);
+        assert_eq!(on, "SOUL-TEXT\n\nUSER-TEXT\n\n---\n\n模式內文\n\n---\n\n情境區段");
+        // 沒有人設：開不開都一樣
+        assert_eq!(
+            assemble_system_prompt(None, true, "模式內文", "情境區段", "索引", &ctx),
+            "模式內文\n\n---\n\n情境區段"
+        );
+    }
+
+    /// 內文是空白的那條分支：走內建提示詞，開頭是人設的 SOUL（不看 include_persona、不帶 USER）。
+    #[test]
+    fn assemble_with_blank_body_uses_builtin_prompt_with_soul() {
+        let persona = mori_core::memory::remote::Persona {
+            soul: "SOUL-TEXT".into(),
+            user: "USER-TEXT".into(),
+        };
+        let ctx = empty_mori_ctx();
+        for include in [false, true] {
+            let out = assemble_system_prompt(Some(&persona), include, "  \n", "情境區段", "索引", &ctx);
+            assert!(out.starts_with("SOUL-TEXT\n\n"), "{include}: {out}");
+            assert!(!out.contains("USER-TEXT"));
+            assert_eq!(out, build_system_prompt(Some("SOUL-TEXT"), "索引", &ctx));
+        }
+        let none = assemble_system_prompt(None, false, "", "情境區段", "索引", &ctx);
+        assert!(none.contains("你是 Mori,一個輕巧、貼心的桌面 AI 管家"));
+    }
 
     #[test]
     fn build_system_prompt_uses_soul_when_provided() {

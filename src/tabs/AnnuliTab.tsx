@@ -215,7 +215,16 @@ export default function AnnuliTab() {
   if (!status.configured) {
     return (
       <div className="mori-tab">
-        <h1 className="mori-tab-title">{t("annuli_tab.title_unconfigured")}</h1>
+        <h1 className="mori-tab-title">
+          {t("annuli_tab.title_unconfigured")}
+          <span
+            className="mori-pill-badge tone-neutral"
+            style={{ marginLeft: 8, verticalAlign: "middle" }}
+            title={t("annuli_tab.archived_badge_title")}
+          >
+            {t("annuli_tab.archived_badge")}
+          </span>
+        </h1>
         <p className="mori-tab-hint">{t("annuli_tab.unconfigured_hint")}</p>
         <div className="mori-annuli-sleep-row" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
           {runtimeInstalled && (
@@ -268,7 +277,16 @@ export default function AnnuliTab() {
   return (
     <div className="mori-tab">
       <div className="mori-annuli-header">
-        <h1 className="mori-tab-title">Annuli — {status.spirit ?? "(unknown spirit)"}</h1>
+        <h1 className="mori-tab-title">
+          Annuli — {status.spirit ?? "(unknown spirit)"}
+          <span
+            className="mori-pill-badge tone-neutral"
+            style={{ marginLeft: 8, verticalAlign: "middle" }}
+            title={t("annuli_tab.archived_badge_title")}
+          >
+            {t("annuli_tab.archived_badge")}
+          </span>
+        </h1>
         <div className="mori-annuli-header-actions">
           <button className="mori-btn" onClick={gotoConfig} title={t("annuli_tab.configure_button")}>
             <IconConfig /> {t("annuli_tab.configure_button")}

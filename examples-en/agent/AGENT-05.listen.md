@@ -23,6 +23,7 @@
 # works for simple intents but failure rate is higher for complex ones.
 provider: codex-bash
 enable_file_include: true
+include_persona: true       # Conversational profile: prepend the full persona (SOUL.md, USER.md). Leave off for tool-only profiles.
 enable_read_skill: true
 enabled_skills:
   - ask_gemini

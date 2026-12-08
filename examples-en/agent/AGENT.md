@@ -5,6 +5,7 @@
 # and shell_skill too (skill_server is dynamic). Switch to any tool-calling provider.
 provider: codex-bash
 enable_file_include: true   # Enable #file: preprocessing (so body can reference ~/.mori/corrections.md)
+include_persona: true       # Conversational profile: prepend the full persona (SOUL.md, USER.md). Leave off for tool-only profiles.
 # enable_read_skill: true  # Uncomment to let LLM dynamically call read_file_text skill
 
 # enabled_skills empty = all built-in skills available (including open_url /

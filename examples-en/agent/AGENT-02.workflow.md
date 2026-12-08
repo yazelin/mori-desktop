@@ -2,6 +2,7 @@
 # Demo of custom shell_skills — turn gh / docker / any CLI into a Mori capability without Rust changes
 provider: codex-bash
 enable_file_include: true
+include_persona: true       # Conversational profile: prepend the full persona (SOUL.md, USER.md). Leave off for tool-only profiles.
 enable_read_skill: true
 shell_skills:
   - name: gh_pr_list
