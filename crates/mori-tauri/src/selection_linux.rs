@@ -197,6 +197,119 @@ fn schedule_clipboard_restore(backup: ClipboardBackup, written: String) {
     });
 }
 
+/// AT-SPI `ATSPI_STATE_ACTIVE`:state 陣列第一個 word 的 bit 1。
+fn is_active_state(states: &[u32]) -> bool {
+    states.first().is_some_and(|word| word & (1 << 1) != 0)
+}
+
+const ATSPI_ROOT: &str = "/org/a11y/atspi/accessible/root";
+const ATSPI_ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+/// 沒回應的程式不能拖住貼上。
+const ATSPI_APP_TIMEOUT: Duration = Duration::from_millis(200);
+const ATSPI_TOTAL_TIMEOUT: Duration = Duration::from_millis(500);
+
+type AtspiRef = (String, zbus::zvariant::OwnedObjectPath);
+
+async fn atspi_children(
+    bus: &zbus::Connection,
+    name: &str,
+    path: &str,
+) -> zbus::Result<Vec<AtspiRef>> {
+    bus.call_method(Some(name), path, Some(ATSPI_ACCESSIBLE), "GetChildren", &())
+        .await?
+        .body()
+        .deserialize()
+}
+
+/// 這個程式有作用中的視窗就回它的程式名稱。
+async fn atspi_active_app(bus: &zbus::Connection, app: AtspiRef) -> Option<String> {
+    let (name, path) = app;
+    for (win_name, win_path) in atspi_children(bus, &name, path.as_str()).await.ok()? {
+        let states: Vec<u32> = bus
+            .call_method(
+                Some(win_name.as_str()),
+                win_path.as_str(),
+                Some(ATSPI_ACCESSIBLE),
+                "GetState",
+                &(),
+            )
+            .await
+            .ok()?
+            .body()
+            .deserialize()
+            .ok()?;
+        if is_active_state(&states) {
+            let pid: u32 = bus
+                .call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus"),
+                    "GetConnectionUnixProcessID",
+                    &(name.as_str(),),
+                )
+                .await
+                .ok()?
+                .body()
+                .deserialize()
+                .ok()?;
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+            return Some(comm.trim().to_string());
+        }
+    }
+    None
+}
+
+async fn atspi_focused_process_inner() -> zbus::Result<Option<String>> {
+    let session = zbus::Connection::session().await?;
+    let address: String = session
+        .call_method(
+            Some("org.a11y.Bus"),
+            "/org/a11y/bus",
+            Some("org.a11y.Bus"),
+            "GetAddress",
+            &(),
+        )
+        .await?
+        .body()
+        .deserialize()?;
+    let bus = zbus::connection::Builder::address(address.as_str())?
+        .build()
+        .await?;
+    let apps = atspi_children(&bus, "org.a11y.atspi.Registry", ATSPI_ROOT).await?;
+    let queries = apps.into_iter().map(|app| {
+        let bus = &bus;
+        async move {
+            tokio::time::timeout(ATSPI_APP_TIMEOUT, atspi_active_app(bus, app))
+                .await
+                .ok()
+                .flatten()
+        }
+    });
+    let mut active: Vec<String> = futures_util::future::join_all(queries)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    // 超過一個說自己是作用中就當作不知道,避免猜錯。
+    Ok((active.len() == 1).then(|| active.remove(0)))
+}
+
+/// Wayland 原生視窗 xdotool 看不到,改問 GNOME 的無障礙匯流排(AT-SPI),
+/// 不需裝擴充套件。沒有支援無障礙介面的程式會回 None。
+async fn atspi_focused_process() -> Option<String> {
+    match tokio::time::timeout(ATSPI_TOTAL_TIMEOUT, atspi_focused_process_inner()).await {
+        Ok(Ok(found)) => found,
+        Ok(Err(e)) => {
+            tracing::debug!(?e, "AT-SPI focus query failed");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("AT-SPI focus query timed out");
+            None
+        }
+    }
+}
+
 /// Terminal app 用 Ctrl+Shift+V（Ctrl+V 在 terminal 是「送 literal ^V 字元」）。
 /// 其他 app 都用 Ctrl+V。比對 process_name（lowercase）的子字串。
 fn needs_shift_for_paste(process_name: &str) -> bool {
@@ -204,7 +317,7 @@ fn needs_shift_for_paste(process_name: &str) -> bool {
     [
         "gnome-terminal", "kgx", "ptyxis",     // GNOME 系列
         "kitty", "alacritty", "wezterm",       // 流行 terminal
-        "foot", "tilix", "terminator", "xterm",
+        "foot", "tilix", "terminator", "xterm", "ghostty",
         "konsole", "urxvt", "rxvt",
     ]
     .iter()
@@ -214,14 +327,23 @@ fn needs_shift_for_paste(process_name: &str) -> bool {
 impl LinuxPasteController {
     /// 主要的 paste-back：
     /// 1. profile 設了 `paste_shortcut` → 完全照辦
-    /// 2. 沒設 → 用 process name 偵測 terminal vs 一般 app
-    /// 3. 偵測失敗（Wayland 原生視窗，xdotool 抓不到）→ fallback Ctrl+V
+    /// 2. 沒設 → 用 process name 偵測 terminal vs 一般 app。Wayland 上先問
+    ///    AT-SPI,因為呼叫端給的名稱(xdotool)看不到原生 Wayland 視窗
+    /// 3. 偵測失敗 → fallback Ctrl+V
     pub async fn paste_back_for_process(
         &self,
         text: &str,
         process_name: &str,
         override_shortcut: Option<mori_core::voice_input_profile::PasteShortcut>,
     ) -> Result<PasteResult> {
+        // 要在寫剪貼簿、送按鍵之前問,拿到的才是使用者正在打字的那個視窗。
+        let focused = if override_shortcut.is_none() && !crate::x11_hotkey::is_x11_session() {
+            atspi_focused_process().await
+        } else {
+            None
+        };
+        let process_name = focused.as_deref().unwrap_or(process_name);
+
         // 貼上前先備份使用者原本複製的內容,貼完再還原(#185)。
         let backup = backup_clipboard();
 
@@ -426,6 +548,21 @@ mod tests {
             "clipboard_changed"
         );
         assert_eq!(read_clipboard("UTF8_STRING").as_deref(), Some(&b"B"[..]));
+    }
+
+    #[test]
+    fn reads_atspi_active_bit() {
+        assert!(is_active_state(&[1 << 1, 0]));
+        assert!(!is_active_state(&[1 << 2, 1 << 1]));
+        assert!(!is_active_state(&[]));
+    }
+
+    /// 查目前桌面的前景程式(唯讀),手動跑:
+    /// `cargo test -p mori-tauri --bin mori-tauri print_focused_process -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "needs a live desktop session"]
+    async fn print_focused_process() {
+        println!("focused={:?}", atspi_focused_process().await);
     }
 
     #[test]
